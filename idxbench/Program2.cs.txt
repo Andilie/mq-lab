@@ -1,0 +1,133 @@
+using System.Diagnostics;
+using System.Text;
+
+const int Ranges = 1_000_000;     // 100 万 range（10 万 topic × 10）
+const int Buckets = 256;          // 按 key 首字节分桶
+const int KeyLen = 32;            // 模拟 tenant/ns/topic/key 的 UTF-8 长度
+const int Lookups = 2_000_000;
+
+static double Pct(double[] a, double q)
+{
+    Array.Sort(a);
+    return a[Math.Clamp((int)(q * (a.Length - 1)), 0, a.Length - 1)];
+}
+
+// 生成 key：首字节 = 桶号，其余填充，保证有序且分布均匀
+static byte[] MakeKey(int i)
+{
+    var k = new byte[KeyLen];
+    k[0] = (byte)(i % Buckets);
+    var tail = Encoding.ASCII.GetBytes($"{i:D24}");
+    Array.Copy(tail, 0, k, 1, Math.Min(24, KeyLen - 1));
+    return k;
+}
+
+Console.WriteLine($"cores={Environment.ProcessorCount}, ranges={Ranges:N0}, buckets={Buckets}, keyLen={KeyLen}");
+
+// ---------- 变体 1：对象数组（byte[] 每 key 一个对象） ----------
+long m0 = GC.GetTotalMemory(true);
+var objStart = new byte[Ranges][];
+var objEnd = new byte[Ranges][];
+var objOwner = new int[Ranges];
+for (int i = 0; i < Ranges; i++) { objStart[i] = MakeKey(i); objEnd[i] = MakeKey(i); }
+long m1 = GC.GetTotalMemory(true);
+Console.WriteLine($"对象数组内存 : {(m1 - m0) / 1024.0 / 1024.0,8:F1} MB   (100 万条，每 key 独立 byte[])");
+
+// ---------- 变体 2：Arena（所有 key 连续，偏移索引） ----------
+long m2 = GC.GetTotalMemory(true);
+var arena = new byte[Ranges * KeyLen];
+var startOff = new int[Ranges];
+var ownerA = new int[Ranges];
+for (int i = 0; i < Ranges; i++)
+{
+    startOff[i] = i * KeyLen;
+    MakeKey(i).CopyTo(arena, i * KeyLen);
+}
+long m3 = GC.GetTotalMemory(true);
+Console.WriteLine($"Arena 内存   : {(m3 - m2) / 1024.0 / 1024.0,8:F1} MB   (紧凑，每条 {(double)Ranges * KeyLen / Ranges:F0} B key)");
+
+// ---------- 查找：对象数组 vs Arena ----------
+var probes = new byte[Lookups][];
+var rnd = new Random(42);
+for (int i = 0; i < Lookups; i++) probes[i] = MakeKey(rnd.Next(Ranges));
+
+static int FindObject(byte[][] keys, ReadOnlySpan<byte> target)
+{
+    int lo = 0, hi = keys.Length - 1, ans = -1;
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) >> 1;
+        if (keys[mid].AsSpan().SequenceCompareTo(target) <= 0) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return ans;
+}
+
+static int FindArena(byte[] data, int stride, ReadOnlySpan<byte> target)
+{
+    int lo = 0, hi = data.Length / stride - 1, ans = -1;
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) >> 1;
+        if (data.AsSpan(mid * stride, stride).SequenceCompareTo(target) <= 0) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return ans;
+}
+
+var s = new double[2000];
+for (int b = 0; b < s.Length; b++)
+{
+    long t0 = Stopwatch.GetTimestamp();
+    int acc = 0;
+    for (int i = 0; i < 1000; i++) acc += Math.Max(0, FindObject(objStart, probes[b * 1000 % Lookups + i]));
+    s[b] = (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency / 1000.0;
+}
+Console.WriteLine($"查找 对象数组: p50 {Pct(s, 0.5),7:F0} ns  p99 {Pct(s, 0.99),7:F0} ns");
+
+for (int b = 0; b < s.Length; b++)
+{
+    long t0 = Stopwatch.GetTimestamp();
+    int acc = 0;
+    for (int i = 0; i < 1000; i++) acc += Math.Max(0, FindArena(arena, KeyLen, probes[b * 1000 % Lookups + i]));
+    s[b] = (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency / 1000.0;
+}
+Console.WriteLine($"查找 Arena   : p50 {Pct(s, 0.5),7:F0} ns  p99 {Pct(s, 0.99),7:F0} ns");
+
+// ---------- 并发查找（8 线程读同一份快照） ----------
+int threads = 8;
+var perThread = 200_000;
+var lat = new double[threads][];
+var swAll = Stopwatch.StartNew();
+var tasks = Enumerable.Range(0, threads).Select(t => Task.Run(() =>
+{
+    var local = new double[perThread];
+    var r = new Random(t);
+    for (int i = 0; i < perThread; i++)
+    {
+        var k = probes[r.Next(Lookups)];
+        long t0 = Stopwatch.GetTimestamp();
+        FindArena(arena, KeyLen, k);
+        local[i] = (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency;
+    }
+    lat[t] = local;
+})).ToArray();
+Task.WaitAll(tasks);
+swAll.Stop();
+var flat = lat.SelectMany(x => x).ToArray();
+Console.WriteLine($"并发 8 线程 : {threads * perThread / swAll.Elapsed.TotalSeconds / 1e6:F2} M ops/s, p50 {Pct(flat, 0.5),6:F0} ns, p99 {Pct(flat, 0.99),7:F0} ns");
+
+// ---------- 更新成本：局部（单桶）vs 全局（整表） ----------
+var sw = Stopwatch.StartNew();
+var copyBucket = new byte[KeyLen * (Ranges / Buckets)];
+Array.Copy(arena, 0, copyBucket, 0, copyBucket.Length);
+sw.Stop();
+Console.WriteLine($"更新 单桶复制: {sw.Elapsed.TotalMilliseconds,8:F2} ms   ({(Ranges / Buckets):N0} 条，{copyBucket.Length / 1024.0 / 1024.0:F2} MB)");
+
+sw.Restart();
+var copyAll = new byte[arena.Length];
+Array.Copy(arena, 0, copyAll, 0, arena.Length);
+sw.Stop();
+Console.WriteLine($"更新 整表复制: {sw.Elapsed.TotalMilliseconds,8:F2} ms   ({Ranges:N0} 条，{arena.Length / 1024.0 / 1024.0:F2} MB)");
+
+Console.WriteLine($"再放大 400 倍（failover 批量改 1000 条，每条都整表复制）: {(double)sw.Elapsed.TotalMilliseconds * 1000:F0} ms");

@@ -1,0 +1,92 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "轮次（跨轮次取中位数）"
+        default: "3"
+      suites:
+        description: "套件：all 或 pool,transport,pipe,mmap,quorum,index 的任意组合"
+        default: "all"
+  push:
+    paths:
+      - "bench/**"
+      - ".github/workflows/bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # SDK 自带 Microsoft.AspNetCore.App —— bench 通过 FrameworkReference 引用它来拿 System.IO.Pipelines
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 环境信息
+        shell: bash
+        run: |
+          echo "=== dotnet ==="
+          dotnet --info | head -25
+          echo "=== 系统 ==="
+          uname -a 2>/dev/null || ver
+
+      - name: 运行基准
+        shell: bash
+        run: |
+          ROUNDS="${{ github.event.inputs.rounds }}"
+          SUITES="${{ github.event.inputs.suites }}"
+          if [ -z "$ROUNDS" ]; then ROUNDS=3; fi
+          if [ -z "$SUITES" ]; then SUITES=all; fi
+          echo "rounds=$ROUNDS  suites=$SUITES"
+          dotnet run -c Release --project bench -- --rounds "$ROUNDS" --suites "$SUITES" --out bench-results
+
+      - name: 写入 Job Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench-results/bench.txt ]; then
+            {
+              echo '```'
+              cat bench-results/bench.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-results/
+          if-no-files-found: warn
+
+  # 只跑内存池：最快的一组，多跑几轮，适合当 PR 门禁
+  pool:
+    name: pool (fast gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: pool 套件
+        run: dotnet run -c Release --project bench -- --rounds 5 --suites pool --out bench-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-pool-linux
+          path: bench-results/
+          if-no-files-found: warn

@@ -1,0 +1,10 @@
+bin/
+obj/
+bench-results/
+data/
+*.user
+.vs/
+.idea/
+
+# WorkBuddy 会话状态，不入库
+.workbuddy/
