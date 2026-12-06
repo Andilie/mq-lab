@@ -1,6 +1,7 @@
 using System.Text.Json;
 
 int rounds = 3;
+int warmup = 2;
 string outDir = "bench-results";
 string? baselinePath = null;
 string suitesArg = "all";
@@ -11,20 +12,21 @@ for (int i = 0; i < args.Length; i++)
     switch (args[i])
     {
         case "--rounds" when i + 1 < args.Length: rounds = int.Parse(args[++i]); break;
+        case "--warmup" when i + 1 < args.Length: warmup = int.Parse(args[++i]); break;
         case "--out" when i + 1 < args.Length: outDir = args[++i]; break;
         case "--baseline" when i + 1 < args.Length: baselinePath = args[++i]; break;
         case "--suites" when i + 1 < args.Length: suitesArg = args[++i]; break;
         case "--data" when i + 1 < args.Length: dataDir = args[++i]; break;
         default:
             Console.Error.WriteLine($"未知参数 {args[i]}");
-            Console.Error.WriteLine("可用：--rounds N  --out DIR  --baseline FILE  --suites LIST  --data DIR");
+            Console.Error.WriteLine("可用：--rounds N  --warmup N  --out DIR  --baseline FILE  --suites LIST  --data DIR");
             return 2;
     }
 }
 
 if (dataDir is not null) Common.UseDataDir(dataDir);
 
-string[] known = ["pool", "transport", "pipe", "mmap", "quorum", "index"];
+string[] known = ["pool", "transport", "pipe", "mmap", "quorum", "index", "sendfile", "pipeline"];
 var want = suitesArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Select(s => s.ToLowerInvariant())
                     .ToHashSet();
@@ -43,18 +45,23 @@ var selected = known.Where(On).ToArray();
 Console.Error.WriteLine($"套件: {string.Join(", ", selected)}");
 
 var all = new List<Case>();
-for (int r = 0; r < rounds; r++)
+for (int r = -warmup; r < rounds; r++)
 {
-    Console.Error.WriteLine($"== round {r + 1}/{rounds} ==");
-    if (On("pool")) all.AddRange(await Safe("pool", Suites.Pool));
-    if (On("transport")) all.AddRange(await Safe("transport", Suites.Transport));
-    if (On("pipe")) all.AddRange(await Safe("pipe", Suites.Pipe));
-    if (On("mmap")) all.AddRange(await Safe("mmap", Suites.Mmap));
-    if (On("quorum")) all.AddRange(await Safe("quorum", Suites.Quorum));
-    if (On("index")) all.AddRange(await Safe("index", () => Task.FromResult(Suites.Index())));
+    bool warm = r < 0;
+    var bag = warm ? new List<Case>() : all;
+
+    Console.Error.WriteLine(warm ? $"== warmup {-r}/{warmup} ==" : $"== round {r + 1}/{rounds} ==");
+    if (On("pool")) bag.AddRange(await Safe("pool", Suites.Pool));
+    if (On("transport")) bag.AddRange(await Safe("transport", Suites.Transport));
+    if (On("pipe")) bag.AddRange(await Safe("pipe", Suites.Pipe));
+    if (On("mmap")) bag.AddRange(await Safe("mmap", Suites.Mmap));
+    if (On("quorum")) bag.AddRange(await Safe("quorum", Suites.Quorum));
+    if (On("index")) bag.AddRange(await Safe("index", () => Task.FromResult(Suites.Index())));
+    if (On("sendfile")) bag.AddRange(await Safe("sendfile", Suites.Sendfile));
+    if (On("pipeline")) bag.AddRange(await Safe("pipeline", Suites.Pipeline));
 }
 
-// 跨轮次取中位数
+// 跨轮次：中位数 + 跨轮 min/max（离散度）
 var agg = new List<Case>();
 foreach (var g in all.GroupBy(c => (c.Suite, c.Name)))
 {
@@ -64,7 +71,14 @@ foreach (var g in all.GroupBy(c => (c.Suite, c.Name)))
     {
         var vals = g.Select(x => x.Metrics.TryGetValue(k, out var v) ? v : double.NaN)
                     .Where(v => !double.IsNaN(v)).OrderBy(v => v).ToArray();
-        if (vals.Length > 0) m[k] = vals[vals.Length / 2];
+        if (vals.Length == 0) continue;
+
+        m[k] = vals[vals.Length / 2];
+        if (k is "p50_ns" or "p99_ns")
+        {
+            m[k + "_min"] = vals[0];
+            m[k + "_max"] = vals[^1];
+        }
     }
     agg.Add(new Case { Suite = g.Key.Suite, Name = g.Key.Name, Metrics = m });
 }
@@ -76,14 +90,26 @@ File.WriteAllText(Path.Combine(outDir, "bench.json"), json);
 
 var sb = new System.Text.StringBuilder();
 sb.AppendLine($"env : {env.os} / {env.arch} / {env.cores} cores / .NET {env.dotnet}");
-sb.AppendLine($"time: {env.timestamp}   rounds: {rounds}");
+sb.AppendLine($"time: {env.timestamp}   rounds: {rounds} (warmup {warmup} discarded)");
 sb.AppendLine($"data: {Common.DataDir}   <- 磁盘相关数字受此目录所在盘影响");
 foreach (var g in agg.GroupBy(c => c.Suite))
 {
     sb.AppendLine();
     sb.AppendLine($"## {g.Key}");
     foreach (var c in g)
-        sb.AppendLine($"  {c.Name,-42} " + string.Join("   ", c.Metrics.Select(kv => $"{kv.Key}={kv.Value:G5}")));
+    {
+        var parts = c.Metrics
+            .Where(kv => !kv.Key.EndsWith("_min") && !kv.Key.EndsWith("_max"))
+            .Select(kv =>
+            {
+                if ((kv.Key == "p50_ns" || kv.Key == "p99_ns")
+                    && c.Metrics.TryGetValue(kv.Key + "_min", out var lo)
+                    && c.Metrics.TryGetValue(kv.Key + "_max", out var hi))
+                    return $"{kv.Key}={kv.Value:G5} [{lo:G5}~{hi:G5}]";
+                return $"{kv.Key}={kv.Value:G5}";
+            });
+        sb.AppendLine($"  {c.Name,-42} " + string.Join("   ", parts));
+    }
 }
 var text = sb.ToString();
 File.WriteAllText(Path.Combine(outDir, "bench.txt"), text);

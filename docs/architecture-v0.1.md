@@ -101,7 +101,56 @@ Linux 单进程 fd 上限通常 65535，调优可到百万但会拖垮内核—�
 ```
 
 **关键决策：ack 等副本，不等 fsync。**
-依据：本机实测 fsync 会让守持久化吞吐停在 40 万级，而副本冗余既能扛整机故障，又不进入写路径的延迟。
+
+| 平台 | 页缓存 ack（多数派） | fsync 后 ack（多数派） | 倍数 |
+|---|---|---|---|
+| Linux（4 核 runner） | 422 µs | 3,860 µs | 9.1× |
+| Windows（12 核 NVMe） | 700–740 µs | 1,962–2,780 µs | 2.8–3.8× |
+
+两个平台方向一致：**fsync 进 ack 路径会把延迟预算吃光**。副本冗余既能扛整机故障，又不进热路径。
+
+### 3.1 已定稿的实现选择（有实测支撑）
+
+| 环节 | 选择 | 依据 |
+|---|---|---|
+| 缓冲租用 | `ArrayPool<byte>.Shared` | 0 B/op；`MemoryPool` 24 B/op（接口装箱税），其余池差异是噪声 |
+| **禁止** | 每批 `new byte[]` | 96 µs（Linux）/ 225 µs（Win），是纯拷贝的 7–12 倍，且每 7 批触发一次 Gen2 |
+| 落盘 | `RandomAccess.Write(handle, span, offset)` | p50 118.7 vs `FileStream` buffer=0 152.6、buffer=1M 205.3；**主因是无共享文件位置**，速度优势只有 10–28% |
+| **日志追加路径不用** | `FileStream` | 共享 `Position` 要加锁；1 MB 缓冲多一次拷贝（+34%）；p99 上 64K 缓冲反而最好（320 vs 406 µs），说明速度差异在噪声边缘 |
+| **日志追加路径不用** | 异步 `WriteAsync` | 源码证实是线程池 + `pread`，无 io_uring；实测 1.9× 慢（118.7 → 227.8），p99 406 → 509 |
+| **禁止** | `FileOptions.WriteThrough` | p99 32.7 ms——每次写都等落盘 |
+| **不采用** | scatter 写（`IReadOnlyList` 重载） | API 存在且语义正确（校验通过），但省 20 µs 拷贝 ≈ 付相近量级开销，净收益为 0 |
+| 收包 | `ReadExactlyAsync` 直落目标缓冲 | 与 `Pipe` 在 Linux 上等价（4.79 vs 4.56 GB/s），代码更短 |
+| 小请求网关 | `Pipe` + `SequenceReader` | 一包多帧时快 4 倍（syscall 200,000 → 1,562） |
+| **禁止** | mmap 直读日志区 | 缺页税 0.198 ms/帧 > 省下的拷贝 0.175 ms/帧（Linux）；Windows 上 p99 崩到 9.7 ms |
+| 复制发送 | 串行即可 | 并行只快 1–5%，两次测量均未复现早期的 20% |
+| 索引 | 不可变有序数组 + 原子替换 | 重建 3.9 ms vs Dictionary 17.0 / Frozen 42.2；查找慢 3 倍但只占 fetch 的 1% |
+
+### 3.2 这些"不用"的边界
+
+上表里三条"不用"**只对日志追加路径成立**，别推到全项目：
+
+| 场景 | 用什么 | 理由 |
+|---|---|---|
+| 日志追加（高吞吐、多写者、固定偏移） | `RandomAccess` **同步** | 无共享位置、无缓冲拷贝、无排队开销 |
+| 需要 `Stream` 接口（`GZipStream` / `CryptoStream` 的上游） | `FileStream` | 那是它的主场 |
+| 请求作用域 IO（HTTP handler、后台任务） | **异步** | 不能让请求线程被磁盘卡住，这里异步就是对的 |
+| 元数据小文件（KB 级、低频） | `File.WriteAllBytes` / `FileStream` | 怎么简单怎么来，性能无关 |
+
+**唯一无条件禁止的是 `WriteThrough`**——它把 fsync 塞进每一次写，p99 从 406 µs 变成 32.7 ms，没有任何场景需要这个。
+
+---
+
+**成本分解（单批 512 KB，2 follower，stop-and-wait）**
+
+| | Linux | Windows |
+|---|---|---|
+| 网络 | 261 µs（40%） | 675–787 µs（62–73%） |
+| follower 落盘 | 288 µs（44%） | 212–314 µs（20–29%） |
+| leader CPU | 100 µs（15%） | 86–98 µs（8–9%） |
+| **合计** | **649 µs（809 MB/s）** | **1,085 µs（484 MB/s）** |
+
+比例是**平台相关**的：Linux 的 loopback 快 2.4 倍，落盘因此升到与网络并列。**不要把百分比写进设计，只把"两者都要优化"写进去。**
 
 ---
 
@@ -110,11 +159,144 @@ Linux 单进程 fd 上限通常 65535，调优可到百万但会拖垮内核—�
 ```
 1. 客户端给 (topic, range, offset, maxBytes)
 2. 稀疏索引查找 → (segment, fileOffset)
-3. mmap 映射该段 → sendfile 直接吐给 socket（零拷贝）
+3. 按段的冷热分两条路：
+     热段（未封口，仍在内存缓冲）→ Socket.Send(span)
+     冷段（已封口）             → sendfile(2) / TransmitFile
 4. 跨段继续；冷段从 S3 拉回本地缓存目录（读穿）
 ```
 
-**读路径不经过托管堆**——这是 3.8GB/s 的前提，任何"先读进 byte[] 再写 socket"的实现都会掉一个数量级。
+**读路径不经过托管堆**——顺序读实测 4.5–4.9 GB/s，任何"先读进 `byte[]` 再写 socket"的实现都会掉一个数量级。
+
+> **.NET 的坑**：`Socket.SendFile` **没有 offset 重载**，只能整文件发送。要"从段文件第 X 字节发 L 字节"，只能 P/Invoke `sendfile`（Linux）/ `TransmitFile`（Windows）。这是托管层唯一必须离开安全 API 的地方，约 100 行平台适配。
+
+**实测收益（Windows / loopback / 512KB 帧，两轮）**：
+
+| 方式 | p50 | p99 | 吞吐 |
+|---|---|---|---|
+| `RandomAccess.Read` + `Socket.Send` | 384–587 µs | 852–1260 µs | 801–1452 MB/s |
+| `TransmitFile`（`bytesPerSend≥256K`） | **291–405 µs** | **582–1104 µs** | **1152–1764 MB/s** |
+| `TransmitFile`（`bytesPerSend=0`，即系统默认） | 660–1200 µs | 1498–2203 µs | 411–653 MB/s |
+
+**三条必须遵守的实现约束**：
+
+1. **`bytesPerSend` 必须显式设 ≥256KB**（取 `min(帧大小, 256K)`）。传 `0` 会让内核按 ~64KB 分片，512KB 帧要切 8 次，**比不优化还慢 22%–113%**。256K 与 512K 的差别在噪声内，取 256K 是为了控制每连接的非分页池占用。
+2. **不要照抄 Kestrel**。它的 `TransmitFile` 调用传的就是 `0`——Kestrel 发文文件时通常小于 64KB，不受影响；我们每帧 512KB，照抄就是负优化。
+3. `TransmitFile` 从**当前文件指针**开始发，调用前要 `SetFilePointerEx`；socket 必须是阻塞模式，否则返回 `ERROR_IO_PENDING`。
+
+详见 `docs/sendfile-bench.md`。
+
+### 4.1 并发模型：零拷贝与异步天然冲突
+
+`sendfile` / `TransmitFile` 是**同步系统调用**，没有"完成后通知"的语义（Windows 的 overlapped 版本除外）。而 .NET 的 socket 是 epoll / IOCP 驱动的异步模型。两者必须显式桥接。
+
+| 形态 | Linux | Windows | 适用 |
+|---|---|---|---|
+| 阻塞 + 每连接一线程 | 可用 | 可用（同步 `TransmitFile`） | 连接数 < 100 |
+| **非阻塞 + `EAGAIN` 退化** | **推荐** | 不适用（`TransmitFile` 无 `EAGAIN` 语义） | 通用 |
+| `overlapped` + IOCP | 无对应物 | 可用，需 `ThreadPoolBoundHandle` | Windows 大并发 |
+
+**Linux 方案（推荐）**：
+
+```csharp
+// 非阻塞 socket
+while (left > 0)
+{
+    nint n = sendfile(fd, fileFd, ref off, left);
+    if (n > 0) { left -= n; continue; }
+    if (n < 0 && errno == EAGAIN)
+    {
+        // 发送缓冲满：剩余字节读进 ArrayPool 缓冲，交给 .NET 的异步发送
+        // .NET 会正确处理 EPOLLOUT，不需要自己管 epoll
+        var rest = rent(left);
+        RandomAccess.Read(fh, rest, off);
+        await socket.SendAsync(rest, SocketFlags.None);
+        break;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    throw ...;
+}
+```
+
+零拷贝覆盖绝大部分数据，退化路径只在发送缓冲满时触发（通常是每帧尾部几 KB）。**不需要自己写 epoll 循环**——退化的那部分交给 .NET。
+
+> **这正是 `dotnet/runtime#47631` 想解决的**：把 `SocketAsyncEngine` 的 epoll/kqueue 等待能力从 `System.Net.Sockets` 抽出来，暴露成 `ThreadPool.RegisterFileDescriptorForPolling(fd, callback)`。有了它，`EAGAIN` 时可以把 fd 注册进去、等可写再重试 `sendfile`，**零拷贝 100% 保持**。但该 issue 2020 年开、至今 open，v1 不能依赖。
+>
+> 同一个 issue 里有人提议"干脆让 ThreadPool 适配 io_uring"——官方仍在 "wonder" 阶段。这也是 v1 不碰 io_uring 的又一个理由：**方向可能由官方统一，自己先写会白费。**
+
+**背压下零拷贝会失效（必须防）**：慢消费者导致发送缓冲持续满，`sendfile` 持续 `EAGAIN`，退化路径持续触发——此时零拷贝覆盖率趋近 0，性能退回 V0 水平（1104 → 700 MB/s）。
+
+| 平台 | 风险 | 防护 |
+|---|---|---|
+| Linux | 退化走 `SendAsync`，**不阻塞线程** | 可接受；只需限制在途字节 |
+| Windows | 同步 `TransmitFile` **阻塞发送线程**，一个慢连接能卡住同线程上的其他连接 | 限制每线程连接数；对持续 `EAGAIN` 的连接降级到异步 `Send` |
+| 通用 | 发送队列无限增长吃内存 | 每连接在途字节上限，超限断开或丢弃 |
+
+**慢消费者不是边缘场景**——消费者积压、网络抖动、下游 GC 都会触发。这条必须在 Gate 2 的故障注入里覆盖。
+
+**Windows 方案**：同步 `TransmitFile` 会阻塞调用线程直到发送完成。两个选择：
+
+- **v1**：固定数量的发送线程，每线程处理一个连接的当前批次。连接数超过线程数时排队。**连接数上千时会成为瓶颈。**
+- **v1.5**：`ThreadPoolBoundHandle.AllocateNativeOverlapped` + `TransmitFile` 的 overlapped 版本，完成回调走 IOCP。复杂度显著上升（`NativeOverlapped` 生命周期、handle 绑定），收益要到几千并发才显现。
+
+> Kafka 的 Java 实现也是这个形状：在 selector 线程里同步调 `transferFrom`，返回 0 时退回普通 `send`。**零拷贝从来没有真正"异步"过。**
+
+### 4.2 TLS 连接：零拷贝不可用
+
+TLS 的 record 层在用户态（.NET → OpenSSL / SChannel），文件数据必须先到用户态加密。`sendfile` / `TransmitFile` 只搬运原始字节，**结构上用不了**。
+
+实测（512KB 帧，明文 vs TLS）：
+
+| 连接 | p50 | 吞吐 |
+|---|---|---|
+| 明文 `TransmitFile` | 468 µs | 1104 MB/s |
+| TLS `Read + SslStream.Write` | **1808 µs（3.9×）** | **274 MB/s（0.25×）** |
+
+代价不在 AES（512KB 的 AES-GCM 只需 100–170 µs），而在 **TLS record 上限 16KB**——512KB 必须切 32 个 record，每个都有自己的头和状态机。
+
+**kTLS 不采用**，两条理由：
+
+1. .NET 的 `SslStream` 不暴露 traffic key，无法配置 kTLS；要用就得放弃 `SslStream`、自己 P/Invoke OpenSSL，等于半个 TLS 栈。
+2. 即使做了，**收益只有 7%**（netdevconf kTLS 论文：`SSL_write` 100 / `sendfile` 93 归一化 CPU 时间）。TLS 下瓶颈是加密，不是拷贝。
+
+所以：**明文连接走零拷贝，TLS 连接走"读 → 加密 → 发"。两条路径在连接建立时确定，不可动态切换。**
+
+### 4.3 数据面不建在 `IDuplexPipe` 抽象上
+
+`Microsoft.AspNetCore.Connections` / BedrockFramework 那套抽象（`ConnectionContext` + `IDuplexPipe`）很优雅：连接就是对双工管道，中间件读写管道，传输可换（TCP / UDS / QUIC）。
+
+**但它和零拷贝不可兼得。** 要发文件，你必须把文件内容写进 `PipeWriter`——一次拷贝，而且目标还是不连续的段。这正是我们实测 Pipe 大批慢 20% 的原因。
+
+Kestrel 是个对照：它有 `SendFileAsync`，但那是 `IHttpResponseBodyFeature` 上的一条**独立旁路**，不是 Pipe 的能力。**零拷贝必须从框架抽象里开个后门。**
+
+所以我们的数据面：
+
+| 层 | 用什么 | 不用什么 |
+|---|---|---|
+| 连接管理 | 自己的 `IConnection`（持有 socket、状态机、发送队列） | `ConnectionContext` |
+| 协议解析 | `SequenceReader` / `SpanReader` 直接读 socket 缓冲 | 中间件管道 |
+| 文件发送 | `sendfile` / `TransmitFile` 直接写 fd | `PipeWriter` |
+
+Bedrock 那套值得抄的是**接口形状**（监听器与连接分离、多传输切换），不是它的管道约束。
+
+### 4.4 外部对照：Garnet 的网络层
+
+微软自己的高性能 C# 服务器（Garnet，VLDB 2026 论文）做法如下：
+
+| 维度 | Garnet | 我们 |
+|---|---|---|
+| 网络模型 | **`SocketAsyncEventArgs` + 完成回调** | 同步 `sendfile` + `EAGAIN` 退化 |
+| 是否用 `System.IO.Pipelines` | **不用** | 数据面不用 |
+| 接收缓冲 | **双缓冲**：`networkReceiveBuffer`（socket 直收）/ `transportReceiveBuffer`（应用读） | 直接读进目标缓冲 |
+| TLS | **两块独立缓冲**，因为必须解密 | 独立路径（`Read` + `SslStream.Write`） |
+| io_uring | **只在存储层**（Tsavorite `NativeStorageDevice`） | 未使用 |
+
+三条结论与我们的判断同构：
+
+1. **连微软的高性能服务器都不在数据面用 Pipe** —— 我们不是特例。
+2. **Garnet 的双缓冲在无 TLS 时合并成同一块内存**（`transportReceiveBuffer = networkReceiveBuffer`），**有 TLS 时必须拆成两块**。这是"TLS 强制引入一次用户态中转"的另一个实例，和我们在发送侧测到的 3.9 倍延迟是同一个物理事实。
+3. **Garnet 的 io_uring 在设备 IO，不在 socket** —— 印证了 io_uring 对网络不是必需品。
+
+一处差异：Garnet 是 Redis 协议、小消息、数据在内存（Tsavorite），**根本没有"文件 → socket"的需求**，所以它不需要 sendfile。它是"网络层怎么组织"的证据，不是"要不要零拷贝"的证据。
 
 ---
 
@@ -278,3 +460,78 @@ ISR 模型：leader 维护 `ISR + 每个 follower 的 LEO`，follower 主动 fet
 | 恢复正确性（torn tail、部分写） | 崩溃注入 + CRC + 恢复后全量校验 |
 | **controller 成为慢节点（gray failure）** | 独立部署、只跑元数据、独立监控（见 §7.5） |
 | 注意力分散到生态 | 严格的"不做清单"，每个功能问"砍了会不会死" |
+
+---
+
+## 12. 形态演进：连接数决定网络模型
+
+吞吐和连接数是**两种不同的资源**。同一个模型不可能同时为"几百个大流量消费者"和"几十万轻客户端"优化。
+
+**原则：在到达 L 档之前，不要预支 XL 档的复杂度。**
+
+| 档位 | 连接数 | 网络模型 | 单连接吞吐（明文 512KB 帧） | 触发切换的信号 |
+|---|---|---|---|---|
+| **S / M** | < 500 | 同步 `sendfile`，一个发送线程处理一个连接的批次 | 1104 MB/s | — |
+| **L** | 500 – 10k | 固定发送线程池 + 每连接发送队列 | 中 | 线程数逼近连接数，慢连接开始拖累邻居 |
+| **XL** | > 10k | SAEA / 完成回调 + 固定大小预分配缓冲 | 低 | 每连接缓冲 × 连接数 撞内存预算 |
+
+### 12.1 每连接的内存成本决定上限
+
+XL 档的约束不是 CPU，是内存：
+
+| 每连接 | 1 万连接 | 10 万连接 |
+|---|---|---|
+| 只存状态机 + 队列（~2 KB） | 20 MB | 200 MB |
+| + 4 KB 接收缓冲 | 40 MB | 400 MB |
+| **+ 64 KB 接收缓冲** | 640 MB | **6.4 GB** |
+
+这就是 Garnet 必须把网络缓冲大小做成显式配置、并且用**受限固定缓冲池**（有硬上限、不做动态扩张）的原因。IoT 形态（几十万设备影子）会撞上同一道算术。
+
+### 12.2 切换的代价：不是换函数，是换连接层
+
+同步 `sendfile` 直接写 socket fd；SAEA 的模型是"填缓冲 → 提交 → 完成回调"。两者的**所有权、生命周期、背压位置**都不同。切换要重写连接状态机、发送队列、错误处理、超时。
+
+判断标准提前定死：**连接数超过 10k，且每连接 64KB 缓冲撞到内存预算时**，才动这一刀。
+
+### 12.3 Windows 侧：异步零拷贝要付 95 µs，S/M 档不值得
+
+Windows 上 `Socket.SendPacketsAsync` + `SendPacketsElement(file, offset, count)` **本身就是异步零拷贝**：
+
+- 底层是 Winsock 的 `TransmitPackets`，原生支持"文件 + 偏移 + 长度"
+- 完成通知走 `SocketAsyncEventArgs.Completed`，**天然在 IOCP 上**
+- 不需要 `ThreadPoolBoundHandle` + `NativeOverlapped`，也不需要 P/Invoke `TransmitFile`
+
+**但实测它比同步慢约 20%**（512KB 帧，三轮）：
+
+| 变体 | run1 | run2 | run3 |
+|---|---|---|---|
+| 同步 `TransmitFile` ps=256K | **396.5 µs** | **423.0 µs** | **388.0 µs** |
+| `SendPacketsAsync` | 489.1 | 494.4 | 499.3 |
+| 差 | +23% | +17% | **+29%** |
+
+异步的 p50 **更稳定**（489/494/499 vs 388–423），说明多出来的是**固定成本**而非抖动——约 **95 µs/帧**，正好对应一次 IOCP 完成 → 线程池调度 → continuation 恢复。
+
+**所以**：
+
+| 档位 | 用哪个 | 理由 |
+|---|---|---|
+| **S / M** | 同步 `TransmitFile`（P/Invoke） | 快 20%；发送线程本来就被这批数据占着，异步换不来东西 |
+| **L / XL** | `SendPacketsAsync`（BCL） | 95 µs 换"不阻塞线程"，在几千连接下是划算的；且方差更小、更可预测 |
+
+`SendPacketsAsync` 的另外三个坑：
+
+1. **`SendPacketsSendSize` 就是 `bytesPerSend`，默认 0（≈64KB），必须显式设 ≥256KB**——否则会重演负优化（慢 22%–113%）。
+2. `SendPacketsFlags` 可加 `TransmitFileOptions.UseKernelApc`（MSDN 称其"can deliver significant performance benefits"，本次实测未单独区分）。
+3. **Linux 上 `SendPacketsAsync` 是逐段写的**：dotnet/runtime#36951 的基准（25 × 36 字节）显示它比单缓冲慢 **37 倍**（42.7 µs vs 1.15 µs），且**不支持文件元素**。Linux 侧只能自己 P/Invoke `sendfile`。
+
+### 12.4 三档选型对照
+
+| | S / M | L | XL |
+|---|---|---|---|
+| 发送 | 同步 `sendfile` / `TransmitFile` | 线程池 + 每连接队列 | SAEA（Win）/ `sendfile` + epoll（Linux） |
+| 接收 | `ReadExactly` 直落目标缓冲 | 同上 | Pipe + 固定段池（Garnet 双缓冲的形状） |
+| 缓冲 | `ArrayPool` 按需 | 同上 | **固定大小预分配 + 硬上限** |
+| 协议解析 | `SequenceReader` | 同上 | 同上 |
+| 切换成本 | — | 小（加队列） | **大（重写连接层）** |
+
+> 这张表是路线图，不是 V1 范围。**V1 只做 S/M**。把它写下来是为了在架构上留出接缝（`IConnection` 接口、`IDevice` 抽象），而不是现在就实现。

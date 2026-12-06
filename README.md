@@ -44,16 +44,18 @@ dotnet run -c Release --project bench -- --rounds 3 --data ./bench-data --out be
 
 输出 `bench.json`（含 OS / 架构 / 核数 / 运行时 / 时间戳）与 `bench.txt`（人读摘要）。
 
-**六组套件**
+**八组套件**
 
 | 套件 | 测什么 | 大致耗时 |
 |---|---|---|
 | `pool` | 缓冲区租用与每批分配的真实成本（含 GC 次数） | 快 |
 | `pipe` | `System.IO.Pipelines` vs `ReadExactlyAsync`，两种负载 | 快 |
 | `index` | `Dictionary` / `FrozenDictionary` / 有序数组：查找、构建、快照复制 | 中 |
-| `quorum` | 复制提交语义：页缓存 ack vs fsync 后 ack | 中 |
+| `quorum` | 复制提交语义：页缓存 ack vs fsync 后 ack，三档批大小 | 中 |
+| `pipeline` | 复制 pipelining：不同在途窗口的吞吐与延迟 | 中 |
 | `transport` | 单批成本分解：leader CPU / 网络 / follower 落盘 | 中 |
 | `mmap` | 内存映射直读日志区 vs 临时缓冲 + 单次 `write` | 中 |
+| `sendfile` | 读路径：`Read+Send` vs `TransmitFile` / `sendfile(2)`，含 `bytesPerSend` 扫描 | 快 |
 
 只跑关心的：
 
@@ -93,13 +95,18 @@ dotnet run -c Release --project bench -- --suites quorum,index --rounds 3
 
 | 结论 | 依据 |
 |---|---|
-| ack 等副本、不等 fsync | 省 5.7 ms p50 / 38 ms p99 |
-| **禁止**每批 `new byte[]` | 比池化慢 95 µs，每 7 批一次 Gen2，p99 可达 14 ms |
+| ack 等副本、不等 fsync | 页缓存 ack vs 落盘 ack：512KB 735 vs 1,944 µs；16KB 96 vs 758 µs；1KB 96 到 730 µs（7.6×） |
+| **禁止**每批 `new byte[]` | 比池化慢 12.7 倍（231.9 vs 18.2 µs），每 7 批一次 Gen2，p99 可达 13.8 ms |
 | 热路径缓冲用 `ArrayPool<byte>.Shared` | 0 B/op，512 KB 与 8 MB 都精确复用 |
-| 瓶颈不在 CPU：网络 49% / follower 落盘 44% / CPU 7% | 单批 1.41 ms 的分解 |
-| 复制发送要并行 | p99 从 5.50 → 2.37 ms |
-| Pipe 只在"一包多帧"时赢 | 大批 −20%，小帧 +4.1×（syscall 200,000 → 1,562） |
-| **否决** mmap 直读日志区 | 省 0.364 ms/帧，付 0.573 ms/帧缺页税 |
+| **成本分解随平台变，别把百分比写进设计** | 网络 40–73%、落盘 20–44%、CPU 8–15%（Linux vs Windows） |
+| **读路径用 `TransmitFile` / `sendfile(2)`** | p50 快 14–34%（365 vs 392 µs）；`bytesPerSend` 必须 ≥256K，传 0 慢 3.1 倍 |
+| **TLS 连接上零拷贝不可用** | 加密在用户态；实测 0.29× 吞吐。kTLS 收益仅 7%（论文），且 .NET 的 `SslStream` 不暴露密钥，不做 |
+| 同步 `sendfile` 优于异步提交 | `SendPacketsAsync`（BCL/IOCP）慢 32%（483 vs 365 µs），但方差更小；只有 L/XL 档才值得用它换"不阻塞线程" |
+| **吞吐由批大小决定，不由并发度** | 16KB 批 × 窗口 1 = **133,890 msg/s / p99 240 µs**；1KB 单条 × 窗口 256 = 26,127 / 9,527 µs |
+| 复制 pipelining 取窗口 4，**不超过 16** | 1KB +1.8×、16KB +1.7×，p99 < 400 µs；窗口 64 的跨轮范围跨度 13 倍，窗口 256 达 70 倍 |
+| 复制"并行发送"的收益**未证实** | 两次运行都只有 1–5%，早期报的 20% 不可复现 |
+| Pipe 大批在 Linux 上不吃亏 | Windows −27%，Linux +5%；小帧两平台都 +4× |
+| **否决** mmap 直读日志区 | 缺页税：Windows 净亏 47%，Linux 净亏 13% |
 | 索引全内存足够 | 100 万条查找 0.3–0.6 µs，快照替换 3–5 ms；重建才是分水岭（数组 3 ms vs Dictionary 15 ms vs Frozen 40 ms） |
 | 控制面用 DotNext，数据面自研 ISR | 见架构文档 |
 
@@ -112,13 +119,21 @@ dotnet run -c Release --project bench -- --suites quorum,index --rounds 3
 | `docs/next-gen-mq-plan-v0.1.md` | 定位、技术赌注、四道 Gate、竞争战略 |
 | `docs/architecture-v0.1.md` | 三种部署形态、五层模块、读写路径、故障矩阵 |
 | `docs/segment-format-v1.md` | 段文件字节级格式、崩溃恢复算法 |
-| `docs/performance-report-2026-12-06.md` | 本轮四组实测汇总 + 决策表 |
+| `docs/benchmark-report.md` | **30 轮全量基准报告（权威版）**：七套件、稳定性分级、决策表、6 次结论修正 |
+| `docs/performance-report-2026-12-06.md` | 早期的四组实测（历史，结论以 `benchmark-report.md` 为准） |
 | `docs/memory-pool-bench.md` | 缓冲区与内存池 |
 | `docs/replication-bench.md` | 复制提交延迟 + 传输成本分解 |
 | `docs/pipe-bench.md` | Pipe 收包路径 |
 | `docs/mmap-bench.md` | mmap 直读日志区 |
 | `docs/index-bench.md` | 索引结构选型（数组 / Dictionary / Frozen / Bf-Tree） |
+| `docs/file-io-guide.md` | .NET 10 文件写入写法对照（`RandomAccess` / `FileStream` / 异步 / scatter） |
+| `docs/sendfile-bench.md` | 读路径零拷贝（`sendfile` / `TransmitFile` / `bytesPerSend`） |
+| `docs/raft-bench.md` | Raft 单组提交延迟（Kommander）：往返 645 µs，大消息有效带宽仅 116 MB/s |
 | `docs/bf-tree-validation.md` | Bf-Tree 稳定性验证（否决） |
+
+## 历史工程（未并入 `bench/`）
+
+`sendfilebench/`、`fileio/`、`bfbench/`、`idxbench*/` 等为一次性验证工程，保留源码供追溯，不参与 CI。
 
 ## 当前阶段
 

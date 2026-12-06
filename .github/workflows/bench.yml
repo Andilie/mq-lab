@@ -4,10 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: "轮次（跨轮次取中位数）"
+        description: "统计轮次（跨轮次取中位数）"
         default: "3"
+      warmup:
+        description: "预热轮次（结果丢弃）"
+        default: "2"
       suites:
-        description: "套件：all 或 pool,transport,pipe,mmap,quorum,index 的任意组合"
+        description: "套件：all 或 pool,transport,pipe,mmap,quorum,pipeline,index,sendfile 的任意组合"
         default: "all"
   push:
     paths:
@@ -47,11 +50,14 @@ jobs:
         shell: bash
         run: |
           ROUNDS="${{ github.event.inputs.rounds }}"
+          WARMUP="${{ github.event.inputs.warmup }}"
           SUITES="${{ github.event.inputs.suites }}"
           if [ -z "$ROUNDS" ]; then ROUNDS=3; fi
+          if [ -z "$WARMUP" ]; then WARMUP=2; fi
           if [ -z "$SUITES" ]; then SUITES=all; fi
-          echo "rounds=$ROUNDS  suites=$SUITES"
-          dotnet run -c Release --project bench -- --rounds "$ROUNDS" --suites "$SUITES" --out bench-results
+          echo "rounds=$ROUNDS  warmup=$WARMUP  suites=$SUITES"
+          dotnet run -c Release --project bench -- \
+            --rounds "$ROUNDS" --warmup "$WARMUP" --suites "$SUITES" --out bench-results
 
       - name: 写入 Job Summary
         if: always()
@@ -83,7 +89,7 @@ jobs:
         with:
           dotnet-version: "10.0.x"
       - name: pool 套件
-        run: dotnet run -c Release --project bench -- --rounds 5 --suites pool --out bench-results
+        run: dotnet run -c Release --project bench -- --rounds 5 --warmup 2 --suites pool --out bench-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -112,6 +118,10 @@ jobs:
           - idxbench3
           - idxbench4
           - idxbench5
+          - fileio
+          - sendfilebench
+          - http3bench
+          - raftbench
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
