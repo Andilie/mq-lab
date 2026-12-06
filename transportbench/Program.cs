@@ -13,20 +13,21 @@ const int Warm = 40;
 var dir = Path.Combine(AppContext.BaseDirectory, "data");
 Directory.CreateDirectory(dir);
 
-var head = new byte[4];
-BinaryPrimitives.WriteInt32LittleEndian(head, Payload);
-var partA = new byte[Payload / 2];
-var partB = new byte[Payload - Payload / 2];
-Random.Shared.NextBytes(partA);
-Random.Shared.NextBytes(partB);
+Memory<byte> head = new byte[4];
+BinaryPrimitives.WriteInt32LittleEndian(head.Span, Payload);
+Memory<byte> partA = new byte[Payload / 2];
+Memory<byte> partB = new byte[Payload - Payload / 2];
+Random.Shared.NextBytes(partA.Span);
+Random.Shared.NextBytes(partB.Span);
 
 var seg0 = new Seg(head);
 var seg2 = seg0.Append(partA).Append(partB);
 
-var sendBuf = ArrayPool<byte>.Shared.Rent(Frame);
-var ack1 = new byte[1];
-var ack2 = new byte[1];
-Assemble(seg0, seg2, sendBuf);
+var sendRented = ArrayPool<byte>.Shared.Rent(Frame);
+Memory<byte> sendBuf = sendRented;
+Memory<byte> ack1 = new byte[1];
+Memory<byte> ack2 = new byte[1];
+Assemble(seg0, seg2, sendBuf.Span);
 
 Console.WriteLine("每批 512 KB = 512 × 1KB 消息；计时覆盖「拼接 + CRC + 双发 + 等 2 个 ack」全过程");
 Console.WriteLine($"轮次 {N}，预热 {Warm}");
@@ -53,7 +54,7 @@ Console.WriteLine($"follower 写页缓存     = P0 − P2 ≈ {p0.Item1 - p2.Ite
 Console.WriteLine($"串行发两路的额外成本   = P0 − P1 ≈ {p0.Item1 - p1.Item1,6:F3} ms");
 Console.WriteLine($"本地写两份的磁盘成本   = M1 − M0 ≈ {m1.Item1 - m0.Item1,6:F3} ms");
 
-ArrayPool<byte>.Shared.Return(sendBuf);
+ArrayPool<byte>.Shared.Return(sendRented);
 try { Directory.Delete(dir, true); } catch { }
 
 // ---------------- 以下为本地函数 ----------------
@@ -61,13 +62,13 @@ try { Directory.Delete(dir, true); } catch { }
 (double, double) CpuOnly()
 {
     uint sink = 0;
-    for (int i = 0; i < Warm; i++) { Assemble(seg0, seg2, sendBuf); sink ^= Crc32C(sendBuf.AsSpan(4, Payload)); }
+    for (int i = 0; i < Warm; i++) { Assemble(seg0, seg2, sendBuf.Span); sink ^= Crc32C(sendBuf.Span.Slice(4, Payload)); }
     var lat = new double[N];
     for (int i = 0; i < N; i++)
     {
         long t0 = Stopwatch.GetTimestamp();
-        Assemble(seg0, seg2, sendBuf);
-        sink ^= Crc32C(sendBuf.AsSpan(4, Payload));
+        Assemble(seg0, seg2, sendBuf.Span);
+        sink ^= Crc32C(sendBuf.Span.Slice(4, Payload));
         lat[i] = Ms(t0);
     }
     if (sink == 0xDEAD_BEEF) Console.Write("");
@@ -80,18 +81,18 @@ try { Directory.Delete(dir, true); } catch { }
     using var f2 = new FileStream(Path.Combine(dir, "m1b.log"), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
     for (int i = 0; i < Warm; i++)
     {
-        Assemble(seg0, seg2, sendBuf);
-        f1.Write(sendBuf.AsSpan(4, Payload));
-        f2.Write(sendBuf.AsSpan(4, Payload));
+        Assemble(seg0, seg2, sendBuf.Span);
+        f1.Write(sendBuf.Span.Slice(4, Payload));
+        f2.Write(sendBuf.Span.Slice(4, Payload));
     }
     var lat = new double[N];
     for (int i = 0; i < N; i++)
     {
         long t0 = Stopwatch.GetTimestamp();
-        Assemble(seg0, seg2, sendBuf);
-        _ = Crc32C(sendBuf.AsSpan(4, Payload));
-        f1.Write(sendBuf.AsSpan(4, Payload));
-        f2.Write(sendBuf.AsSpan(4, Payload));
+        Assemble(seg0, seg2, sendBuf.Span);
+        _ = Crc32C(sendBuf.Span.Slice(4, Payload));
+        f1.Write(sendBuf.Span.Slice(4, Payload));
+        f2.Write(sendBuf.Span.Slice(4, Payload));
         lat[i] = Ms(t0);
     }
     return (Pct(lat, 0.50), Pct(lat, 0.99));
@@ -113,23 +114,24 @@ async Task<(double, double)> Tcp(int pa, int pb, bool writeDisk, bool parallel)
             cli.NoDelay = true;
             cli.ReceiveBufferSize = 1 << 20;
             var ns = cli.GetStream();
-            var buf = ArrayPool<byte>.Shared.Rent(Frame);
+            var rentedBuf = ArrayPool<byte>.Shared.Rent(Frame);
+            Memory<byte> buf = rentedBuf;
             FileStream? f = writeDisk ? new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20) : null;
             try
             {
                 while (true)
                 {
-                    await ns.ReadExactlyAsync(buf.AsMemory(0, 4));
-                    int len = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
+                    await ns.ReadExactlyAsync(buf[..4]);
+                    int len = BinaryPrimitives.ReadInt32LittleEndian(buf.Span[..4]);
                     if (len <= 0 || len > Payload) break;
-                    await ns.ReadExactlyAsync(buf.AsMemory(4, len));
-                    if (f is not null) f.Write(buf.AsSpan(4, len));
+                    await ns.ReadExactlyAsync(buf.Slice(4, len));
+                    if (f is not null) f.Write(buf.Span.Slice(4, len));
                     ns.WriteByte(1);
                 }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buf);
+                ArrayPool<byte>.Shared.Return(rentedBuf);
                 if (f is not null) await f.DisposeAsync();
             }
         }
@@ -145,28 +147,28 @@ async Task<(double, double)> Tcp(int pa, int pb, bool writeDisk, bool parallel)
     var s2 = c2.GetStream();
     var lat = new double[N];
 
-    async ValueTask<long> Ack(NetworkStream ns, byte[] b)
+    async ValueTask<long> Ack(NetworkStream ns, Memory<byte> b)
     {
-        await ns.ReadExactlyAsync(b.AsMemory(0, 1));
+        await ns.ReadExactlyAsync(b);
         return Stopwatch.GetTimestamp();
     }
 
     async ValueTask One()
     {
-        Assemble(seg0, seg2, sendBuf);
-        _ = Crc32C(sendBuf.AsSpan(4, Payload));
+        Assemble(seg0, seg2, sendBuf.Span);
+        _ = Crc32C(sendBuf.Span.Slice(4, Payload));
         var r1 = Ack(s1, ack1);
         var r2 = Ack(s2, ack2);
         if (parallel)
         {
-            var w1 = s1.WriteAsync(sendBuf.AsMemory(0, Frame)).AsTask();
-            var w2 = s2.WriteAsync(sendBuf.AsMemory(0, Frame)).AsTask();
+            var w1 = s1.WriteAsync(sendBuf.Slice(0, Frame)).AsTask();
+            var w2 = s2.WriteAsync(sendBuf.Slice(0, Frame)).AsTask();
             await Task.WhenAll(w1, w2);
         }
         else
         {
-            s1.Write(sendBuf.AsSpan(0, Frame));
-            s2.Write(sendBuf.AsSpan(0, Frame));
+            s1.Write(sendBuf.Span.Slice(0, Frame));
+            s2.Write(sendBuf.Span.Slice(0, Frame));
         }
         await r1;
         await r2;
@@ -194,10 +196,10 @@ static void Show(string label, (double p50, double p99) r)
     Console.WriteLine($"{label,-40} p50 {r.p50,6:F3} ms   p99 {r.p99,6:F3} ms   等效 {mbs,7:N0} MB/s/路");
 }
 
-static void Assemble(Seg first, Seg last, byte[] dest)
+static void Assemble(Seg first, Seg last, Span<byte> dest)
 {
     var seq = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
-    seq.CopyTo(dest.AsSpan(0, (int)seq.Length));
+    seq.CopyTo(dest.Slice(0, (int)seq.Length));
 }
 
 static double Ms(long t0) => (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;

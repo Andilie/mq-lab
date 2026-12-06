@@ -29,10 +29,10 @@ long fileLen = new FileInfo(seg).Length;
 var sw = Stopwatch.StartNew();
 using (var fs = new FileStream(seg, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan))
 {
-    var buf = new byte[1 << 20];
+    Memory<byte> buf = new byte[1 << 20];
     long read = 0;
     int n;
-    while ((n = fs.Read(buf, 0, buf.Length)) > 0) read += n;
+    while ((n = fs.Read(buf.Span)) > 0) read += n;
     sw.Stop();
     Console.WriteLine($"read {read / 1024.0 / 1024.0:F0} MB in {sw.ElapsedMilliseconds} ms => {read / 1024.0 / 1024.0 / sw.Elapsed.TotalSeconds:F0} MB/s");
 }
@@ -45,8 +45,8 @@ using (var fs = new FileStream(seg, FileMode.Open, FileAccess.Read, FileShare.Re
     using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
         FileShare.None, 1 << 20, FileOptions.None);
 
-    var msg = new byte[MsgSize];
-    Random.Shared.NextBytes(msg);
+    Memory<byte> msg = new byte[MsgSize];
+    Random.Shared.NextBytes(msg.Span);
 
     int batchCount = total / batch;
     var lat = new double[batchCount];
@@ -55,7 +55,7 @@ using (var fs = new FileStream(seg, FileMode.Open, FileAccess.Read, FileShare.Re
     for (int b = 0; b < batchCount; b++)
     {
         var one = Stopwatch.StartNew();
-        for (int i = 0; i < batch; i++) fs.Write(msg, 0, msg.Length);
+        for (int i = 0; i < batch; i++) fs.Write(msg.Span);
         if (syncPerBatch) fs.Flush(true); else fs.Flush(false);
         one.Stop();
         lat[b] = one.Elapsed.TotalMilliseconds;

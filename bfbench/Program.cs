@@ -17,18 +17,18 @@ await Task.Delay(2000);
 using var tcp = new TcpClient("127.0.0.1", Port) { NoDelay = true };
 var net = tcp.GetStream();
 var pending = new MemoryStream();
-var rb = new byte[1 << 16];
+Memory<byte> rb = new byte[1 << 16];
 int rpos = 0, rlen = 0;
 
 int ReadByteRaw()
 {
     if (rpos >= rlen)
     {
-        rlen = net.Read(rb, 0, rb.Length);
+        rlen = net.Read(rb.Span);
         rpos = 0;
         if (rlen <= 0) throw new EndOfStreamException();
     }
-    return rb[rpos++];
+    return rb.Span[rpos++];
 }
 
 string ReadLine()

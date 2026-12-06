@@ -100,10 +100,10 @@ using (var fs = new FileStream(segPath, FileMode.Create, FileAccess.Write, FileS
     fs.SetLength(SegSize);
 }
 using var handle = File.OpenHandle(segPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-var buf = new byte[ReadBytes];
+Memory<byte> buf = new byte[ReadBytes];
 
 // 预热
-for (int i = 0; i < 200; i++) RandomAccess.Read(handle, buf, (long)rnd.Next((int)(SegSize - ReadBytes)));
+for (int i = 0; i < 200; i++) RandomAccess.Read(handle, buf.Span, (long)rnd.Next((int)(SegSize - ReadBytes)));
 
 var fetchSamples = new double[500];
 for (int s = 0; s < fetchSamples.Length; s++)
@@ -114,7 +114,7 @@ for (int s = 0; s < fetchSamples.Length; s++)
         int idx = Array.BinarySearch(relOff, targets[(s * 20 + i) % Lookups]);
         if (idx < 0) idx = ~idx - 1;
         long pos = filePos[Math.Clamp(idx, 0, SparsePerSeg - 1)] % (SegSize - ReadBytes);
-        RandomAccess.Read(handle, buf, pos);
+        RandomAccess.Read(handle, buf.Span, pos);
     }
     fetchSamples[s] = (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency / 20.0;
 }

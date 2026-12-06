@@ -127,11 +127,11 @@ async Task Run(string name, Action<Socket, SafeFileHandle, int> send)
 
     var consumer = Task.Run(() =>
     {
-        var b = new byte[1 << 20];
+        Memory<byte> b = new byte[1 << 20];
         long got = 0;
         while (got < Total)
         {
-            int n = client.Receive(b, 0, b.Length, SocketFlags.None);
+            int n = client.Receive(b.Span, SocketFlags.None);
             if (n <= 0) break;
             got += n;
         }

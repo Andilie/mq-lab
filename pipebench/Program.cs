@@ -58,21 +58,22 @@ async Task<long> ServePlain(int port, int count, int frameBytes, CancellationTok
         cli.ReceiveBufferSize = 1 << 20;
         var s = cli.GetStream();
 
-        var buf = ArrayPool<byte>.Shared.Rent(frameBytes);
-        var head = new byte[4];
+        var rented = ArrayPool<byte>.Shared.Rent(frameBytes);
+        Memory<byte> buf = rented;
+        Memory<byte> head = new byte[4];
         try
         {
             long got = 0;
             for (int i = 0; i < count; i++)
             {
-                await s.ReadExactlyAsync(head.AsMemory(0, 4), ct);              // 第一次读：长度前缀
-                int len = BinaryPrimitives.ReadInt32LittleEndian(head);
-                await s.ReadExactlyAsync(buf.AsMemory(0, len), ct);             // 第二次读：正文
+                await s.ReadExactlyAsync(head[..4], ct);              // 第一次读：长度前缀
+                int len = BinaryPrimitives.ReadInt32LittleEndian(head.Span);
+                await s.ReadExactlyAsync(buf[..len], ct);             // 第二次读：正文
                 got += len;
             }
             return got;
         }
-        finally { ArrayPool<byte>.Shared.Return(buf); }
+        finally { ArrayPool<byte>.Shared.Return(rented); }
     }
     finally { l.Stop(); }
 }
@@ -162,16 +163,16 @@ static async Task Send(NetworkStream s, int frameBytes, int count, CancellationT
 {
     int perBlock = Math.Max(1, Math.Min(64, (512 * 1024) / (frameBytes + 4)));
     int blockBytes = perBlock * (frameBytes + 4);
-    var block = new byte[blockBytes];
-    Random.Shared.NextBytes(block);
+    Memory<byte> block = new byte[blockBytes];
+    Random.Shared.NextBytes(block.Span);
     for (int i = 0; i < perBlock; i++)                       // 先填随机数，再写长度前缀
-        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(i * (frameBytes + 4)), frameBytes);
+        BinaryPrimitives.WriteInt32LittleEndian(block.Span.Slice(i * (frameBytes + 4)), frameBytes);
 
     int done = 0;
     while (done < count)
     {
         int n = Math.Min(perBlock, count - done);
-        await s.WriteAsync(block.AsMemory(0, n * (frameBytes + 4)), ct);
+        await s.WriteAsync(block.Slice(0, n * (frameBytes + 4)), ct);
         done += n;
     }
 }

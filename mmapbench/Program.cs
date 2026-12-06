@@ -150,12 +150,12 @@ static void ReceiveExactly(Socket sock, Span<byte> dst)
 
 static async Task Send(NetworkStream s, int count, int frameBytes, CancellationToken ct)
 {
-    var buf = new byte[frameBytes];
-    buf.AsSpan().Fill(Pattern);
+    Memory<byte> buf = new byte[frameBytes];
+    buf.Span.Fill(Pattern);
     for (int i = 0; i < count; i++)
     {
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(frameBytes - 4), i);
-        await s.WriteAsync(buf.AsMemory(0, frameBytes), ct);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Span.Slice(frameBytes - 4), i);
+        await s.WriteAsync(buf[..frameBytes], ct);
     }
 }
 
@@ -164,14 +164,14 @@ static bool Verify(string path, int count, int frameBytes)
     try
     {
         using var fs = File.OpenRead(path);
-        var b = new byte[4];
+        Memory<byte> b = new byte[4];
         for (int i = 0; i < count; i += 50)
         {
             fs.Position = (long)i * frameBytes;
             if (fs.ReadByte() != Pattern) return false;
             fs.Position = (long)i * frameBytes + frameBytes - 4;
-            fs.ReadExactly(b);
-            if (BinaryPrimitives.ReadInt32LittleEndian(b) != i) return false;
+            fs.ReadExactly(b.Span);
+            if (BinaryPrimitives.ReadInt32LittleEndian(b.Span) != i) return false;
         }
         return true;
     }

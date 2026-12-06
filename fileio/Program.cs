@@ -17,11 +17,11 @@ foreach (var m in typeof(RandomAccess).GetMethods(BindingFlags.Public | BindingF
     Console.WriteLine("  " + m);
 
 // ---- 构造 3 段与 8 段的源 ----
-var head = new byte[8];
-var partA = new byte[Sz / 2];
-var partB = new byte[Sz - head.Length - partA.Length];
-Random.Shared.NextBytes(partA);
-Random.Shared.NextBytes(partB);
+Memory<byte> head = new byte[8];
+Memory<byte> partA = new byte[Sz / 2];
+Memory<byte> partB = new byte[Sz - head.Length - partA.Length];
+Random.Shared.NextBytes(partA.Span);
+Random.Shared.NextBytes(partB.Span);
 
 var s0 = new Seg(head);
 var sLast = s0.Append(partA).Append(partB);
@@ -39,22 +39,22 @@ Console.WriteLine($"3 段：{three.Length} 个 buffer，合计 {three.Sum(x => x
 Console.WriteLine($"8 段：{eight.Length} 个 buffer，合计 {eight.Sum(x => x.Length):N0} 字节");
 Console.WriteLine();
 
-var dst = new byte[Sz];
+Memory<byte> dst = new byte[Sz];
 long cap = (long)Sz * (N + 80) * 2;
 
 var h = File.OpenHandle(Path.Combine(dir, "s.bin"), FileMode.Create, FileAccess.ReadWrite, FileShare.None,
                         FileOptions.None, preallocationSize: cap);
 
 // 1) 只拼装，不写
-var lat1 = Run(N, _ => seq.CopyTo(dst));
+var lat1 = Run(N, _ => seq.CopyTo(dst.Span));
 Print("拼装：Sequence(3 段) → 连续缓冲（无 IO）", lat1);
 
 // 2) 拼装 + 写
 long off2 = 0;
 var lat2 = Run(N, _ =>
 {
-    seq.CopyTo(dst);
-    RandomAccess.Write(h, dst, off2);
+    seq.CopyTo(dst.Span);
+    RandomAccess.Write(h, dst.Span, off2);
     off2 += Sz;
 });
 Print("拼装 + RandomAccess.Write", lat2);
@@ -81,7 +81,7 @@ Print("scatter 直写（8 段，不拼装）", lat4);
 long off5 = 0;
 var lat5 = Run(N, _ =>
 {
-    RandomAccess.Write(h, dst, off5);
+    RandomAccess.Write(h, dst.Span, off5);
     off5 += Sz;
 });
 Print("纯 RandomAccess.Write（连续，对照）", lat5);
@@ -94,12 +94,12 @@ Console.WriteLine($"纯写（连续）    ≈ {P50(lat5),7:F1} µs   scatter 3 �
 
 // ---- 校验 scatter 写出的字节是否正确 ----
 {
-    var back = new byte[Sz];
+    Memory<byte> back = new byte[Sz];
     long first = (cap / 2) / Sz * Sz;
-    RandomAccess.Read(h, back, first);
-    bool ok = back.AsSpan(0, 8).SequenceEqual(head)
-           && back.AsSpan(8, partA.Length).SequenceEqual(partA)
-           && back.AsSpan(8 + partA.Length).SequenceEqual(partB);
+    RandomAccess.Read(h, back.Span, first);
+    bool ok = back.Span[..8].SequenceEqual(head.Span)
+           && back.Span.Slice(8, partA.Length).SequenceEqual(partA.Span)
+           && back.Span.Slice(8 + partA.Length).SequenceEqual(partB.Span);
     Console.WriteLine($"校验 3 段 scatter 内容：{(ok ? "OK" : "MISMATCH")}");
 }
 

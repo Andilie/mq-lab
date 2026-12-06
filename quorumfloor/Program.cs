@@ -16,22 +16,23 @@ var dir = Path.Combine(AppContext.BaseDirectory, "data");
 Directory.CreateDirectory(dir);
 
 // 模拟"网络解析器吐出来的 batch"：长度前缀 + 两段 payload，共 3 段，物理不连续
-var head = new byte[4];
-BinaryPrimitives.WriteInt32LittleEndian(head, Payload);
-var partA = new byte[Payload / 2];
-var partB = new byte[Payload - Payload / 2];
-Random.Shared.NextBytes(partA);
-Random.Shared.NextBytes(partB);
+Memory<byte> head = new byte[4];
+BinaryPrimitives.WriteInt32LittleEndian(head.Span, Payload);
+Memory<byte> partA = new byte[Payload / 2];
+Memory<byte> partB = new byte[Payload - Payload / 2];
+Random.Shared.NextBytes(partA.Span);
+Random.Shared.NextBytes(partB.Span);
 
 var seg0 = new Seg(head);
 var seg1 = seg0.Append(partA);
 var seg2 = seg1.Append(partB);
 
-var sendBuf = ArrayPool<byte>.Shared.Rent(Frame);
-var ack1 = new byte[1];
-var ack2 = new byte[1];
+var sendRented = ArrayPool<byte>.Shared.Rent(Frame);
+Memory<byte> sendBuf = sendRented;
+Memory<byte> ack1 = new byte[1];
+Memory<byte> ack2 = new byte[1];
 
-Assemble(seg0, seg2, sendBuf);
+Assemble(seg0, seg2, sendBuf.Span);
 Console.WriteLine("真实写路径：ReadOnlySequence(3 段) → 池化缓冲 → CRC32C → socket");
 Console.WriteLine($"batch = {MsgsPerBatch} × {MsgBytes}B = {Payload / 1024} KB，轮次 {Batches}，follower 2");
 Console.WriteLine();
@@ -43,9 +44,9 @@ Show("B 落盘（follower fsync 后 ack）", b);
 
 Console.WriteLine($"fsync 增量  多数派 p50 +{b.MinP50 - a.MinP50:F3} ms  p99 +{b.MinP99 - a.MinP99:F3} ms");
 Console.WriteLine($"            全部   p50 +{b.MaxP50 - a.MaxP50:F3} ms  p99 +{b.MaxP99 - a.MaxP99:F3} ms");
-Console.WriteLine($"（校验位 {Crc32C(sendBuf.AsSpan(4, Payload)):X8}，仅确认 CRC 真的算过了）");
+Console.WriteLine($"（校验位 {Crc32C(sendBuf.Span.Slice(4, Payload)):X8}，仅确认 CRC 真的算过了）");
 
-ArrayPool<byte>.Shared.Return(sendBuf);
+ArrayPool<byte>.Shared.Return(sendRented);
 
 // ---------- 以下为本地函数与类型 ----------
 
@@ -66,22 +67,23 @@ async Task<Res> Run(int port1, int port2, bool fsync)
             using var cli = await l.AcceptTcpClientAsync();
             cli.NoDelay = true;
             var ns = cli.GetStream();
-            var buf = ArrayPool<byte>.Shared.Rent(Frame);
+            var rentedBuf = ArrayPool<byte>.Shared.Rent(Frame);
+            Memory<byte> buf = rentedBuf;
             try
             {
                 await using var f = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
                 while (true)
                 {
-                    await ns.ReadExactlyAsync(buf.AsMemory(0, 4));
-                    int len = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
+                    await ns.ReadExactlyAsync(buf[..4]);
+                    int len = BinaryPrimitives.ReadInt32LittleEndian(buf.Span[..4]);
                     if (len <= 0 || len > Payload) break;
-                    await ns.ReadExactlyAsync(buf.AsMemory(4, len));
-                    f.Write(buf.AsSpan(4, len));          // 池化缓冲直接落盘，不经 ToArray
+                    await ns.ReadExactlyAsync(buf.Slice(4, len));
+                    f.Write(buf.Span.Slice(4, len));          // 池化缓冲直接落盘，不经 ToArray
                     if (fsync) f.Flush(true);
                     ns.WriteByte(1);
                 }
             }
-            finally { ArrayPool<byte>.Shared.Return(buf); }
+            finally { ArrayPool<byte>.Shared.Return(rentedBuf); }
         }
         catch { }
     }
@@ -96,12 +98,12 @@ async Task<Res> Run(int port1, int port2, bool fsync)
 
     for (int i = 0; i < Warmup; i++)
     {
-        Assemble(seg0, seg2, sendBuf);
-        _ = Crc32C(sendBuf.AsSpan(4, Payload));
+        Assemble(seg0, seg2, sendBuf.Span);
+        _ = Crc32C(sendBuf.Span.Slice(4, Payload));
         var w1 = AckAsync(s1, ack1);
         var w2 = AckAsync(s2, ack2);
-        s1.Write(sendBuf.AsSpan(0, Frame));
-        s2.Write(sendBuf.AsSpan(0, Frame));
+        s1.Write(sendBuf.Span.Slice(0, Frame));
+        s2.Write(sendBuf.Span.Slice(0, Frame));
         await w1; await w2;
     }
 
@@ -114,16 +116,16 @@ async Task<Res> Run(int port1, int port2, bool fsync)
     for (int i = 0; i < Batches; i++)
     {
         long c0 = Stopwatch.GetTimestamp();
-        Assemble(seg0, seg2, sendBuf);
+        Assemble(seg0, seg2, sendBuf.Span);
         long c1t = Stopwatch.GetTimestamp();
-        sink ^= Crc32C(sendBuf.AsSpan(4, Payload));
+        sink ^= Crc32C(sendBuf.Span.Slice(4, Payload));
         long c2t = Stopwatch.GetTimestamp();
 
         long t0 = Stopwatch.GetTimestamp();
         var r1 = AckAsync(s1, ack1);        // 先挂读，再发，避免读启动晚于发送的偏差
         var r2 = AckAsync(s2, ack2);
-        s1.Write(sendBuf.AsSpan(0, Frame));
-        s2.Write(sendBuf.AsSpan(0, Frame));
+        s1.Write(sendBuf.Span.Slice(0, Frame));
+        s2.Write(sendBuf.Span.Slice(0, Frame));
         long a1 = await r1;
         long a2 = await r2;
 
@@ -160,15 +162,15 @@ static void Show(string label, Res r)
 }
 
 // 把非连续 Sequence 拼进池化缓冲——真实 append 前必做的一步
-static void Assemble(Seg first, Seg last, byte[] dest)
+static void Assemble(Seg first, Seg last, Span<byte> dest)
 {
     var seq = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
-    seq.CopyTo(dest.AsSpan(0, (int)seq.Length));
+    seq.CopyTo(dest.Slice(0, (int)seq.Length));
 }
 
-static async ValueTask<long> AckAsync(NetworkStream ns, byte[] one)
+static async ValueTask<long> AckAsync(NetworkStream ns, Memory<byte> one)
 {
-    await ns.ReadExactlyAsync(one.AsMemory(0, 1));
+    await ns.ReadExactlyAsync(one);
     return Stopwatch.GetTimestamp();
 }
 

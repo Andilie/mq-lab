@@ -26,15 +26,15 @@ static partial class Suites
         int port = 7810 + window + (frame == 1024 ? 0 : 100);
         int total = warm + batches;
 
-        var head = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(head, frame);
-        var payload = new byte[frame];
-        Random.Shared.NextBytes(payload);
+        Memory<byte> head = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(head.Span, frame);
+        Memory<byte> payload = new byte[frame];
+        Random.Shared.NextBytes(payload.Span);
 
         var seg0 = new Seg(head);
         var segLast = seg0.Append(payload);
-        var sendBuf = ArrayPool<byte>.Shared.Rent(frame + 4);
-        Assemble(seg0, segLast, sendBuf);
+        var sendRented = ArrayPool<byte>.Shared.Rent(frame + 4);
+        Assemble(seg0, segLast, sendRented);
 
         var p1 = Path.Combine(Common.DataDir, $"p{port}a.log");
         var p2 = Path.Combine(Common.DataDir, $"p{port}b.log");
@@ -50,21 +50,22 @@ static partial class Suites
                 cli.NoDelay = true;
                 cli.ReceiveBufferSize = 1 << 20;
                 var ns = cli.GetStream();
-                var buf = ArrayPool<byte>.Shared.Rent(frame + 4);
+                var rented = ArrayPool<byte>.Shared.Rent(frame + 4);
+                Memory<byte> buf = rented;
                 await using var f = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
                 try
                 {
                     while (true)
                     {
-                        await ns.ReadExactlyAsync(buf.AsMemory(0, 4));
-                        int len = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
+                        await ns.ReadExactlyAsync(buf[..4]);
+                        int len = BinaryPrimitives.ReadInt32LittleEndian(buf.Span[..4]);
                         if (len <= 0 || len > frame) break;
-                        await ns.ReadExactlyAsync(buf.AsMemory(4, len));
-                        f.Write(buf.AsSpan(4, len));
+                        await ns.ReadExactlyAsync(buf.Slice(4, len));
+                        f.Write(buf.Span.Slice(4, len));
                         ns.WriteByte(1);
                     }
                 }
-                finally { ArrayPool<byte>.Shared.Return(buf); }
+                finally { ArrayPool<byte>.Shared.Return(rented); }
             }
             catch { }
         }
@@ -85,7 +86,7 @@ static partial class Suites
         int ackCursor = 0;
         var pumpTask = Task.Run(async () =>
         {
-            var b = new byte[1];
+            Memory<byte> b = new byte[1];
             try
             {
                 while (ackCursor < total)
@@ -106,8 +107,8 @@ static partial class Suites
         void Send(int idx)
         {
             sendTs[idx] = Stopwatch.GetTimestamp();
-            s1.Write(sendBuf.AsSpan(0, frame + 4));
-            s2.Write(sendBuf.AsSpan(0, frame + 4));
+            s1.Write(sendRented.AsSpan(0, frame + 4));
+            s2.Write(sendRented.AsSpan(0, frame + 4));
         }
 
         try
@@ -142,7 +143,7 @@ static partial class Suites
             try { s1.Close(); s2.Close(); } catch { }
             l1.Stop(); l2.Stop();
             try { await Task.WhenAll(t1, t2, pumpTask); } catch { }
-            ArrayPool<byte>.Shared.Return(sendBuf);
+            ArrayPool<byte>.Shared.Return(sendRented);
             Common.TryDelete(p1);
             Common.TryDelete(p2);
         }

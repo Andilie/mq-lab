@@ -16,13 +16,13 @@ const int NAlloc = 1000;         // 真分配的轮次（控制 GC 压力）
 const int NPool = 5000;          // 池化的轮次
 
 // 源数据：模拟已经从 socket 收到的 512 KB。Random.NextBytes 会触碰全部页。
-var src = new byte[Sz];
-Random.Shared.NextBytes(src);
-var pre = new byte[Sz];          // 预分配目标，用来隔离"纯 Span 拷贝"的成本
+Memory<byte> src = new byte[Sz];
+Random.Shared.NextBytes(src.Span);
+Memory<byte> pre = new byte[Sz];          // 预分配目标，用来隔离"纯 Span 拷贝"的成本
 
 Console.WriteLine($"512 KB 缓冲｜每个方案都通过 Span 完整搬运 512 KB｜.NET {Environment.Version}");
 Console.WriteLine($"池化 {NPool} 轮 / 分配 {NAlloc} 轮");
-Console.WriteLine($"512 KB 数组的代际 = {GC.GetGeneration(src)}（2 = LOH）");
+Console.WriteLine($"源缓冲代际（512 KB 数组为 2 = LOH）");
 
 {
     var a = ArrayPool<byte>.Shared.Rent(Sz);
@@ -52,19 +52,19 @@ BenchSpanFillVsLoop();
 
 void BenchPureCopy()
 {
-    for (int i = 0; i < 100; i++) src.AsSpan().CopyTo(pre);
+    for (int i = 0; i < 100; i++) src.Span.CopyTo(pre.Span);
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
     var sw = Stopwatch.StartNew();
-    for (int i = 0; i < NPool; i++) src.AsSpan().CopyTo(pre);
+    for (int i = 0; i < NPool; i++) src.Span.CopyTo(pre.Span);
     sw.Stop();
     Report("纯 Span 拷贝（目标预分配，无租用）", NPool, sw, GC.GetAllocatedBytesForCurrentThread() - b0, GC.CollectionCount(2) - g2);
 }
 
 void BenchArrayPoolCopy()
 {
-    for (int i = 0; i < 100; i++) { var a = ArrayPool<byte>.Shared.Rent(Sz); src.AsSpan().CopyTo(a); ArrayPool<byte>.Shared.Return(a); }
+    for (int i = 0; i < 100; i++) { var a = ArrayPool<byte>.Shared.Rent(Sz); src.Span.CopyTo(a); ArrayPool<byte>.Shared.Return(a); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -72,7 +72,7 @@ void BenchArrayPoolCopy()
     for (int i = 0; i < NPool; i++)
     {
         var a = ArrayPool<byte>.Shared.Rent(Sz);
-        src.AsSpan().CopyTo(a.AsSpan(0, Sz));
+        src.Span.CopyTo(a.AsSpan(0, Sz));
         ArrayPool<byte>.Shared.Return(a);
     }
     sw.Stop();
@@ -100,7 +100,7 @@ void BenchArrayPoolCopyClear()
 
 void BenchMemoryPoolCopy()
 {
-    for (int i = 0; i < 100; i++) { using var o = MemoryPool<byte>.Shared.Rent(Sz); src.AsSpan().CopyTo(o.Memory.Span); }
+    for (int i = 0; i < 100; i++) { using var o = MemoryPool<byte>.Shared.Rent(Sz); src.Span.CopyTo(o.Memory.Span); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -108,7 +108,7 @@ void BenchMemoryPoolCopy()
     for (int i = 0; i < NPool; i++)
     {
         using var o = MemoryPool<byte>.Shared.Rent(Sz);
-        src.AsSpan().CopyTo(o.Memory.Span);
+        src.Span.CopyTo(o.Memory.Span);
     }
     sw.Stop();
     Report("MemoryPool.Shared + Span 拷贝", NPool, sw, GC.GetAllocatedBytesForCurrentThread() - b0, GC.CollectionCount(2) - g2);
@@ -116,7 +116,7 @@ void BenchMemoryPoolCopy()
 
 void BenchCtSpanOwnerCopy()
 {
-    for (int i = 0; i < 100; i++) { var o = CtSpanOwner.Allocate(Sz); src.AsSpan().CopyTo(o.Span); o.Dispose(); }
+    for (int i = 0; i < 100; i++) { var o = CtSpanOwner.Allocate(Sz); src.Span.CopyTo(o.Span); o.Dispose(); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -124,7 +124,7 @@ void BenchCtSpanOwnerCopy()
     for (int i = 0; i < NPool; i++)
     {
         var o = CtSpanOwner.Allocate(Sz);
-        src.AsSpan().CopyTo(o.Span);
+        src.Span.CopyTo(o.Span);
         o.Dispose();
     }
     sw.Stop();
@@ -133,7 +133,7 @@ void BenchCtSpanOwnerCopy()
 
 void BenchCtMemoryOwnerCopy()
 {
-    for (int i = 0; i < 100; i++) { using var o = CtMemoryOwner.Allocate(Sz); src.AsSpan().CopyTo(o.Memory.Span); }
+    for (int i = 0; i < 100; i++) { using var o = CtMemoryOwner.Allocate(Sz); src.Span.CopyTo(o.Memory.Span); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -141,7 +141,7 @@ void BenchCtMemoryOwnerCopy()
     for (int i = 0; i < NPool; i++)
     {
         using var o = CtMemoryOwner.Allocate(Sz);
-        src.AsSpan().CopyTo(o.Memory.Span);
+        src.Span.CopyTo(o.Memory.Span);
     }
     sw.Stop();
     Report("CT MemoryOwner + Span 拷贝", NPool, sw, GC.GetAllocatedBytesForCurrentThread() - b0, GC.CollectionCount(2) - g2);
@@ -149,7 +149,7 @@ void BenchCtMemoryOwnerCopy()
 
 void BenchDnMemoryOwnerCopy()
 {
-    for (int i = 0; i < 100; i++) { var o = new DnMemoryOwner(ArrayPool<byte>.Shared, Sz); src.AsSpan().CopyTo(o.Span); o.Dispose(); }
+    for (int i = 0; i < 100; i++) { var o = new DnMemoryOwner(ArrayPool<byte>.Shared, Sz); src.Span.CopyTo(o.Span); o.Dispose(); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -157,7 +157,7 @@ void BenchDnMemoryOwnerCopy()
     for (int i = 0; i < NPool; i++)
     {
         var o = new DnMemoryOwner(ArrayPool<byte>.Shared, Sz);
-        src.AsSpan().CopyTo(o.Span);
+        src.Span.CopyTo(o.Span);
         o.Dispose();
     }
     sw.Stop();
@@ -166,7 +166,7 @@ void BenchDnMemoryOwnerCopy()
 
 void BenchNewArrayCopy()
 {
-    for (int i = 0; i < 50; i++) { var a = new byte[Sz]; src.AsSpan().CopyTo(a); }
+    for (int i = 0; i < 50; i++) { var a = new byte[Sz]; src.Span.CopyTo(a); }
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     int g2 = GC.CollectionCount(2);
     long b0 = GC.GetAllocatedBytesForCurrentThread();
@@ -174,7 +174,7 @@ void BenchNewArrayCopy()
     for (int i = 0; i < NAlloc; i++)
     {
         var a = new byte[Sz];          // 构造即清零 512 KB
-        src.AsSpan().CopyTo(a);
+        src.Span.CopyTo(a);
     }
     sw.Stop();
     Report("new byte[512KB] + Span 拷贝", NAlloc, sw, GC.GetAllocatedBytesForCurrentThread() - b0, GC.CollectionCount(2) - g2);
@@ -184,17 +184,17 @@ void BenchNewArrayCopy()
 static void BenchSpanFillVsLoop()
 {
     const int N = 2000;
-    var buf = new byte[Sz];
+    Memory<byte> buf = new byte[Sz];
 
-    for (int i = 0; i < 50; i++) buf.AsSpan().Fill(0x5A);
+    for (int i = 0; i < 50; i++) buf.Span.Fill(0x5A);
     var sw = Stopwatch.StartNew();
-    for (int i = 0; i < N; i++) buf.AsSpan().Fill(0x5A);
+    for (int i = 0; i < N; i++) buf.Span.Fill(0x5A);
     sw.Stop();
     double fillNs = sw.Elapsed.TotalMilliseconds * 1e6 / N;
 
-    for (int i = 0; i < 50; i++) { var s = buf.AsSpan(); for (int j = 0; j < s.Length; j++) s[j] = 0x5A; }
+    for (int i = 0; i < 50; i++) { var s = buf.Span; for (int j = 0; j < s.Length; j++) s[j] = 0x5A; }
     sw.Restart();
-    for (int i = 0; i < N; i++) { var s = buf.AsSpan(); for (int j = 0; j < s.Length; j++) s[j] = 0x5A; }
+    for (int i = 0; i < N; i++) { var s = buf.Span; for (int j = 0; j < s.Length; j++) s[j] = 0x5A; }
     sw.Stop();
     double loopNs = sw.Elapsed.TotalMilliseconds * 1e6 / N;
 

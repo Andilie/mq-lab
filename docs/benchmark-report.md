@@ -5,6 +5,8 @@
 工程：`bench/`　结果：`bench-results/bench.json`、`bench-results/bench.txt`
 
 > 本报告取代 `docs/performance-report-2026-12-06.md` 与各分项文档中的汇总性结论。分项文档（`memory-pool-bench.md`、`replication-bench.md`、`pipe-bench.md`、`mmap-bench.md`、`index-bench.md`、`sendfile-bench.md`）保留作过程记录，其中被后续数据修正的地方已在本文第 6 节列出。
+>
+> 第 7 节为 **GitHub Actions 三份 CI 结果的交叉验证**（2026-12-06，Ubuntu/Windows，4 核，.NET 10.0.15），用于区分"跨平台成立的结论"与"本机平台假象"。
 
 ---
 
@@ -12,7 +14,7 @@
 
 **写路径与读路径都已达标，性能不再是风险项。** 八套件全部跑 **30 轮 + 3 轮预热丢弃**，结论零反转，剩余漂移全部是平台噪声。
 
-**吞吐的第一决定因素是批大小，不是并发度。** 16KB 批 × 不 pipelining = **133,890 msg/s / p99 240 µs**，优于 1KB 单条 × 窗口 256 的 26,127 / 9,527 µs。
+**吞吐的第一决定因素是批大小，不是并发度。** 16KB 批 × 不 pipelining = **133,890 msg/s / p99 240 µs**，优于 1KB 单条 × 窗口 256 的 26,127 / 9,527 µs。这条以及另外 9 条结论已在 Ubuntu/Windows 两份 CI 结果上交叉验证成立（第 7 节）。
 
 真正该投入的是正确性（段格式、崩溃恢复、ISR 边界），不是继续压缩延迟。
 
@@ -143,6 +145,45 @@ V3 看着最快，但它的前提是"预触碰不要钱"。日志段写一次、
 | 1KB | 落盘 全部 | 1,069.3 µs | 2,054.4 µs | 0.86 | 878 |
 
 （msg/s 按 1KB/条折算：512KB 批 = 512 条）
+
+> **勘误（2026-12-07，已修复并重跑验证）**：本表的 **MB/s 与 msg/s 两列曾不可用于"多数派"**。旧代码 `Suites.Quorum.cs` 的每轮 `Round()` 同时 `await` 了 follower A 和 B 两个 ack，墙钟时间统计的是**等最慢那个**；随后把同一个 `mbps` 同时贴给了"多数派"和"全部"两行。
+> 延迟列（p50/p99）当时就是对的：`latMin = min(x1,x2) − t0` 是多数派，`latMax = max(x1,x2) − t0` 是全部。
+>
+> **修复**：分别累计 `sumMinTicks` / `sumMaxTicks`，多数派与全部各按自己的 ack 耗时算吞吐，口径与 `pipeline` 套件一致（只算 ack 往返，不含拼装）。
+>
+> **验证**（`G:/mq-lab/bench-results-quorumfix/bench.txt`，3 轮 + 1 轮预热，G 盘）：
+
+| 批大小/模式 | 修复前（两行相同） | 修复后多数派 | 修复后全部 | MB/s 比值 vs p50 倒数比 |
+|---|---|---|---|---|
+| 512KB 页缓存 | 392 | **653.25** | 461.48 | 1.42 vs 1.41 ✓ |
+| 16KB 页缓存 | 94 | **124.03** | 100.98 | 1.23 vs 1.25 ✓ |
+| 1KB 页缓存 | 7.3 | **9.58** | 7.35 | 1.30 vs 1.29 ✓ |
+| 512KB 落盘 | 193 | **248.42** | 204.61 | 1.21 vs 1.21 ✓ |
+| 16KB 落盘 | 13.4 | **19.48** | 13.45 | 1.45 vs 1.44 ✓ |
+| 1KB 落盘 | 0.86 | **1.24** | 0.85 | 1.47 vs 1.47 ✓ |
+
+> **交叉验证**：修复后 16KB 多数派 124.03 MB/s 与 `pipeline` 16KB 窗口 1 的约 130.8 MB/s 吻合；1KB 多数派 9,805 msg/s 与 pipeline 窗口 1 的 10,058 msg/s 吻合。修复前两者差 25–30%，正是 bug 的痕迹。
+>
+> 本表下方的三档横向对比仍是**修复前**的 30 轮历史数据，吞吐列仅供回顾，**新的多数派吞吐以上表为准**。
+>
+> **Span 化审计（2026-12-07）**：逐个核对热路径后，`Assemble` 的入参从 `byte[] dest` 改为 `Span<byte> dest`（`Suites.Net.cs:179`，三个调用点隐式转换）。其余热路径本来就是 Span：`Crc32C(ReadOnlySpan<byte>)`、socket `Write(span)`、`FileStream.Write(span)`、日志追加 `RandomAccess.Write(handle, span, offset)`。所有 `new byte[]` 都在初始化阶段一次分配（`head`/`partA`/`partB`/1 字节 ack buffer），**每轮 `Round()` 零分配**；`sendBuf` 来自 `ArrayPool.Rent`。ack buffer 用 `byte[1]` + `AsMemory()` 是因为 `ReadExactlyAsync` 的异步签名不能接受 `ref struct` Span，1 字节且只分配一次。
+> 重跑结果 `G:/mq-lab/bench-results-quorumfix-span/bench.txt`：512KB 页缓存多数派 656.51 MB/s（上轮 653.25），1KB 9.61（上轮 9.58）；16KB 波动到 110.41（上轮 124.03，p50 110.6→126.1 µs，3 轮小样本噪声）。多数派/全部吞吐比仍严格等于 p50 倒数比，语义未变。
+>
+> **预分配缓冲的类型语义（2026-12-07）**：用户要求即便是一次性预分配也不留裸 `byte[]` 变量——能用 `Span<byte>` 就用，跨 `await` 或要存进 `Seg`（`ReadOnlyMemory<byte>`）的就用 `Memory<byte>`。三个核心套件已改：
+> - `head` / `partA` / `partB` / `payload` / `block` → `Memory<byte>`（喂 `Seg` 或跨 `WriteAsync`），同步填充走 `.Span`；
+> - `ack1` / `ack2`、接收缓冲 → `Memory<byte>`（跨 `ReadExactlyAsync`），同步 `Write` / `FileStream.Write` 走 `.Span`；
+> - `Assemble` 入参 `Span<byte>`（已改）；
+> - `ArrayPool.Rent` 的返回值单独留作 `rented` / `rentedBuf` 供 `Return`，缓冲变量本身是 `Memory<byte>`/`Span<byte>`。
+>
+> 全量重跑 `G:/mq-lab/bench-results-spanmem/bench.txt`（3 轮 + 1 预热）：八套件全部通过，多数派/全部吞吐比仍等于 p50 倒数比；pipeline 16KB 窗口 4 = 241,110 msg/s（原 231,430），量级一致。**没有引入 GC 压力**（所有变体 `B_per_op=0`, `gen2=0`）。
+>
+> **全仓库风格统一（2026-12-07）**：按用户要求把 18 个项目全部统一为 Span/Memory 语义（能用 Span 用 Span，跨 await / 进 `ReadOnlyMemory` 字段用 `Memory<byte>`，`new byte[]` 仅作后端存储）。全项目编译通过。全量重跑 `G:/mq-lab/bench-results-allspan/bench.txt`：quorum 512KB 页缓存多数派 643.15 MB/s（上轮 643.93）、pipeline 1KB 窗口 4 16,608 msg/s（上轮 17,089），均为 3 轮噪声，无回归。
+>
+> **保留的 13 处裸 `byte[]`（都是被测对象或第三方 API 签名，不是遗漏）**：
+> - 被测对象：`Suites.Storage.cs:49` 与 `poolbench:169,176` 的 `new byte[512KB]`；`idxbench2` 的 objKeys/arena/buckets/copyBucket/copyAll；`idxbench5:31` target；`fileio:33` `byte[8][]`
+> - 第三方 API 要求 byte[]：`http3bench:46`（`ByteArrayContent`）、`raftbench:82`（Kommander `ReplicateLogs`）
+>
+> 依据微软官方文档 `memory-t-usage-guidelines`（规则 1/2/4/5 与"无所有者 Memory 实例"章节）与 `memory-and-spans`：`Span<T>` 是 `readonly ref struct`，不能装箱、不能做引用类型字段、不能跨 await；`Memory<T> x = new T[N]` 是官方标准写法。
 
 **三条结论**：
 
@@ -314,6 +355,7 @@ min 只有中位数的 1/3。如果只跑一轮撞上 min，会得出"默认参�
 
 | # | 原结论 | 修正后 | 原因 |
 |---|---|---|---|
+| 7 | quorum 表里多数派吞吐 = 401,460 msg/s（512KB） | 修复后等全部；多数派实际约 668,920 msg/s（3 轮） | `Round()` 强制等两个 follower 的 ack，却把同一吞吐贴给两行；已改为分算 `sumMinTicks`/`sumMaxTicks` 并重跑验证（2026-12-07） |
 | 1 | fsync 会压死写吞吐（48k msg/s 天花板） | fsync 完全负担得起（32.5 万 msg/s） | 首轮撞上一次 100ms 级抖动，且数据写在系统盘 |
 | 2 | "ack 等副本不等 fsync" 省 5.7 ms p50 / 38 ms p99 | 实际省 1.16 / 2.44 ms | 基准把 follower 数据写进了 C 盘，且等的是最慢的那个 follower |
 | 3 | 并行发送 p99 从 5.50 → 2.37 ms | 无收益（-7.5% ~ +5%） | 首次是幸运样本；`NetworkStream.WriteAsync` 在阻塞 socket 上不真并行 |
@@ -325,20 +367,73 @@ min 只有中位数的 1/3。如果只跑一轮撞上 min，会得出"默认参�
 
 ---
 
-## 7. 边界
+## 7. CI 三平台交叉验证（2026-12-06）
 
-| 项 | 说明 |
-|---|---|
-| 平台 | 全部实测在 **Windows 10 + NTFS + loopback**。Linux 由 CI 覆盖（`bench` job），结论以 CI 为准 |
-| 绝对值 | 同一次运行内的横向比较可信；跨机器、跨会话只能看量级 |
-| 负载 | 合成负载（固定大小消息、无 key 倾斜），不是真实业务 trace |
-| 并发 | 除 pool 的 8 线程读取外，其余为单线程发送，**未测万级连接** |
-| fsync | quorum B 的数字受宿主磁盘影响极大（CI 的 runner 是网络存储，比本机慢一倍） |
-| TLS | 同机 loopback，客户端与服务端共享 CPU；真实部署服务端吞吐应更高，但不会回到明文量级 |
+本地 30 轮全量在 Windows 12 核 + G 盘 NVMe 上完成。GitHub Actions 另有三份结果，用来回答一个问题：**哪些结论是架构结论，哪些只是本机假象？**
+
+| 编号 | 文件 | 环境 | 轮数 |
+|---|---|---|---|
+| ① | `bench-ubuntu-latest (1)/bench.txt` | Ubuntu 26.04.1 / 4 核 / .NET 10.0.15，全量八套件 | 3（预热 2） |
+| ② | `bench-pool-linux/bench.txt` | Ubuntu 26.04.1 / 4 核 / .NET 10.0.15，仅 pool | 5（预热 2） |
+| ③ | `bench-windows-latest/bench.txt` | Windows 10.0.26100 / 4 核 / .NET 10.0.15，全量八套件 | 3（预热 2） |
+
+**注意**：CI 只有 3–5 轮，本地是 30 轮。CI 的用途是**验证方向与做回归门禁**，不是提供绝对值。下文所有倍数都是同一次运行内横向比较。
+
+### 7.1 跨平台成立（可以写进设计）
+
+| 结论 | 本地 30 轮 | CI Ubuntu | CI Windows | 判定 |
+|---|---|---|---|---|
+| 每批 `new byte[]` 灾难 | 12.7× 慢于池化 | 13.3× | 6.0× | **成立** |
+| 小帧 Pipe 优于 `ReadExactly` | 3.1× | 3.9× | 6.8× | **成立，且 Windows 更强** |
+| 并行发送无稳定收益 | P1 慢 3.5% | P1 慢 13% | **P1 快 10%** | **成立（方向会翻转 = 噪声）** |
+| mmap 首触最慢、净亏 | 净亏 148 µs | 净亏 66 µs | 净亏 169 µs | **成立，三平台一致** |
+| 等全部副本贵于多数派 | 1KB：96→123 µs | 39.5→55.3 µs | 87.4→97.8 µs | **成立** |
+| `FrozenDictionary` 不用 | 查找输、构建 3.2× | 查找输、构建 2.5× | 查找平、构建 3.2× | **成立** |
+| `TransmitFile` 必须传 ps≥256K | ps=0 慢 3.1× | —（走 `sendfile(2)`） | ps=0 慢 2.1× | **成立** |
+| TLS 让零拷贝失效 | 吞吐 0.29× | 0.30× | 0.33× | **成立，非常稳定的 ~3× 代价** |
+| 大批量优于大窗口 | 16KB w1 是 1KB w256 的 5.1× | 8.9× | 2.9× | **成立** |
+| 窗口越大尾延迟越差 | w256 p99 9.5 ms | w256 p99 3.36 ms | w256 p99 5.71 ms | **成立** |
+
+### 7.2 平台相关（不能写进设计）
+
+| 项 | 本地 Win 12 核 | CI Ubuntu 4 核 | CI Windows 4 核 | 处理 |
+|---|---|---|---|---|
+| 大批 512KB：Pipe vs `ReadExactly` | Pipe −21% | **Pipe +6%** | Pipe −16% | 已推翻过一次（第 6 节 #5），CI 再次确认**平台相关** |
+| 1KB 页缓存多数派 p50 | 96.2 µs | **39.5 µs** | 87.4 µs | Linux 的 loopback/调度明显更轻；引用只说量级 |
+| quorum 512KB 页缓存吞吐 | 392 MB/s（旧值） | 779 MB/s（旧值） | 982 MB/s（旧值） | 三份 CI 均为修复前二进制，此列实为**等全部**；本机修复后多数派 653 MB/s；跨机器不追这个数 |
+| CI Windows 的纯 Span p50 | 18.6 µs | — | **57.6 µs** | 同文件 ArrayPool 是 17.5 µs，纯 Span 是 3 轮里的冷启动异常；pool-linux 5 轮为 11.6 µs |
+
+### 7.3 CI 暴露的新事实
+
+1. **fsync 尾延迟在 CI 上是 23–27 ms**（512KB 落盘 p99：Ubuntu 27.3 ms、Windows 23.6 ms），而本地只有 2.7 ms。两个 runner 同时恶化，说明这是**托管 runner 网络盘的共性**，不是操作系统差异。第 2.5 节"B 只能引用倍数、不能引用绝对值"的限制从此有了跨平台证据，而且比原先估计的更严重。
+2. **并行发送的方向会翻转**。本地 −3.5%、Ubuntu −13%、Windows +10%，同一个优化在不同环境给出相反符号。这比当初"五次测量全是幸运样本"更彻底地判了它死刑：**连符号都不稳定，不值得再测。**
+3. **CI Windows 的 `sendfile` 家族**再次验证了 ps 参数：`ps=default` 1526 MB/s、`ps=256K` 3250 MB/s；`SendPacketsAsync` 2398 MB/s 居中。与本地排序完全一致。
+4. **16KB 批在途 1 仍是最优吞吐/延迟折中**：Ubuntu 343k msg/s、Windows CI 158k、本地 134k；而 1KB + 在途 256 分别为 39k / 54k / 26k 且 p99 高一个数量级。第 5 节"吞吐靠生产端攒批"这条在三个环境都站得住。
+
+### 7.4 CI 的使用规则
+
+- **回归门禁**：用同平台、同轮数的历史结果比 p50，涨幅 > 25% 报警（workflow 已配置）。
+- **方向验证**：跨平台的倍数比值（3× TLS、3–7× 小帧 Pipe、6–18× 池化）可以引用。
+- **禁止**：拿 CI 的 3 轮 p99 当 SLO、拿 CI 的 fsync 绝对值当线上预期、拿 Ubuntu 的 39 µs 与本地 96 µs 直接相减。
+- **要补的**：Linux 上 30 轮全量目前没有跑过（CI 为了时长只跑 3 轮）。若要给 Linux 下 SLO，需要先解决 CI 时长预算，而不是相信这 3 轮。
 
 ---
 
-## 8. 复跑
+## 8. 边界
+
+| 项 | 说明 |
+|---|---|
+| 平台 | 本地 30 轮在 **Windows 10 + NTFS + G 盘 NVMe + loopback**；Linux 由 CI 覆盖，见第 7 节。跨平台结论只取方向与倍数 |
+| 绝对值 | 同一次运行内的横向比较可信；跨机器、跨会话只能看量级 |
+| 负载 | 合成负载（固定大小消息、无 key 倾斜），不是真实业务 trace |
+| 并发 | 除 pool 的 8 线程读取外，其余为单线程发送，**未测万级连接** |
+| fsync | quorum B 的数字受宿主磁盘影响极大：本地 2.7 ms p99，CI 23–27 ms p99（runner 网络盘） |
+| TLS | 同机 loopback，客户端与服务端共享 CPU；真实部署服务端吞吐应更高，但不会回到明文量级 |
+| CI 轮数 | 3–5 轮，只用于方向与回归门禁；30 轮数据只在本地 Windows 上有 |
+
+---
+
+## 9. 复跑
 
 ```bash
 # 全量，30 轮 + 3 轮预热

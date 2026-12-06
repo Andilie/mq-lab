@@ -1,7 +1,9 @@
 bin/
 obj/
 bench-results/
+bench-results-*/
 data/
+bench-data/
 *.user
 .vs/
 .idea/

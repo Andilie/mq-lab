@@ -14,18 +14,18 @@ static partial class Suites
     public static Task<List<Case>> Pool()
     {
         const int NPool = 2000, NAlloc = 500;
-        var src = new byte[Frame];
-        Random.Shared.NextBytes(src);
-        var pre = new byte[Frame];
+        Memory<byte> src = new byte[Frame];
+        Random.Shared.NextBytes(src.Span);
+        Memory<byte> pre = new byte[Frame];
         var res = new List<Case>();
 
         res.Add(Common.Measure("pool", "纯 Span 拷贝（无租用）", NPool,
-            () => src.AsSpan().CopyTo(pre)));
+            () => src.Span.CopyTo(pre.Span)));
 
         res.Add(Common.Measure("pool", "ArrayPool + Span 拷贝", NPool, () =>
         {
             var a = ArrayPool<byte>.Shared.Rent(Frame);
-            src.AsSpan().CopyTo(a.AsSpan(0, Frame));
+            src.Span.CopyTo(a.AsSpan(0, Frame));
             ArrayPool<byte>.Shared.Return(a);
         }));
 
@@ -41,13 +41,13 @@ static partial class Suites
         res.Add(Common.Measure("pool", "MemoryPool.Shared + Span 拷贝", NPool, () =>
         {
             using var o = MemoryPool<byte>.Shared.Rent(Frame);
-            src.AsSpan().CopyTo(o.Memory.Span);
+            src.Span.CopyTo(o.Memory.Span);
         }));
 
         res.Add(Common.Measure("pool", "new byte[512KB] + Span 拷贝", NAlloc, () =>
         {
             var a = new byte[Frame];
-            src.AsSpan().CopyTo(a);
+            src.Span.CopyTo(a);
         }));
 
         return Task.FromResult(res);
@@ -197,14 +197,14 @@ static partial class Suites
         try
         {
             using var fs = File.OpenRead(path);
-            var b = new byte[4];
+            Memory<byte> b = new byte[4];
             for (int i = 0; i < count; i += 25)
             {
                 fs.Position = (long)i * Frame;
                 if (fs.ReadByte() != Pattern) return false;
                 fs.Position = (long)i * Frame + Frame - 4;
-                fs.ReadExactly(b);
-                if (BinaryPrimitives.ReadInt32LittleEndian(b) != i) return false;
+                fs.ReadExactly(b.Span);
+                if (BinaryPrimitives.ReadInt32LittleEndian(b.Span) != i) return false;
             }
             return true;
         }
@@ -217,12 +217,12 @@ static partial class Suites
 
     static async Task SendFrames(NetworkStream s, int count, int frameBytes, CancellationToken ct)
     {
-        var buf = new byte[frameBytes];
-        buf.AsSpan().Fill(Pattern);
+        Memory<byte> buf = new byte[frameBytes];
+        buf.Span.Fill(Pattern);
         for (int i = 0; i < count; i++)
         {
-            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(frameBytes - 4), i);
-            await s.WriteAsync(buf.AsMemory(0, frameBytes), ct);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.Span.Slice(frameBytes - 4), i);
+            await s.WriteAsync(buf[..frameBytes], ct);
         }
     }
 }

@@ -20,10 +20,10 @@ static partial class Suites
         {
             using var h = File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.None,
                                           FileOptions.None, preallocationSize: total);
-            var seed = new byte[SfFrame];
-            Random.Shared.NextBytes(seed);
+            Memory<byte> seed = new byte[SfFrame];
+            Random.Shared.NextBytes(seed.Span);
             for (int i = 0; i < SfFrames; i++)
-                RandomAccess.Write(h, seed, (long)i * SfFrame);
+                RandomAccess.Write(h, seed.Span, (long)i * SfFrame);
         }
 
         var buf = GC.AllocateArray<byte>(SfFrame, pinned: true);
@@ -85,7 +85,7 @@ static partial class Suites
         var consumer = Task.Run(async () =>
         {
             await clientSsl.AuthenticateAsClientAsync("localhost");
-            var b = new byte[1 << 16];
+            Memory<byte> b = new byte[1 << 16];
             long got = 0;
             while (got < total)
             {
@@ -154,11 +154,11 @@ static partial class Suites
 
         var consumer = Task.Run(() =>
         {
-            var b = new byte[1 << 20];
+            Memory<byte> b = new byte[1 << 20];
             long got = 0;
             while (got < total)
             {
-                int n = client.Receive(b, 0, b.Length, SocketFlags.None);
+                int n = client.Receive(b.Span, SocketFlags.None);
                 if (n <= 0) break;
                 got += n;
             }
@@ -209,11 +209,11 @@ static partial class Suites
 
         var consumer = Task.Run(() =>
         {
-            var b = new byte[1 << 20];
+            Memory<byte> b = new byte[1 << 20];
             long got = 0;
             while (got < total)
             {
-                int n = client.Receive(b, 0, b.Length, SocketFlags.None);
+                int n = client.Receive(b.Span, SocketFlags.None);
                 if (n <= 0) break;
                 got += n;
             }

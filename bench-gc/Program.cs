@@ -45,8 +45,8 @@ async Task<(double, double, double, double)> Run(int intervalMs)
 
     var writerTasks = Enumerable.Range(0, Writers).Select(i => Task.Run(() =>
     {
-        var msg = new byte[MsgSize];
-        Random.Shared.NextBytes(msg);
+        Memory<byte> msg = new byte[MsgSize];
+        Random.Shared.NextBytes(msg.Span);
         while (!stop.IsCancellationRequested)
         {
             if (intervalMs > 0)
@@ -55,7 +55,7 @@ async Task<(double, double, double, double)> Run(int intervalMs)
                     Thread.Yield();
             }
             long t0 = Stopwatch.GetTimestamp();
-            streams[i].Write(msg, 0, MsgSize);
+            streams[i].Write(msg.Span[..MsgSize]);
             if (intervalMs == 0)
             {
                 streams[i].Flush(true);
