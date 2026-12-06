@@ -90,3 +90,33 @@ jobs:
           name: bench-pool-linux
           path: bench-results/
           if-no-files-found: warn
+
+  # 归档不会腐烂：只编译历史实验工程，不运行、不产出数字
+  # 排除 bfbench（依赖 Microsoft.Garnet，几十 MB 且启动会探测 IMDS）
+  build-archive:
+    name: build archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - bench-gc
+          - quorumfloor
+          - transportbench
+          - poolbench
+          - pipebench
+          - mmapbench
+          - idxbench
+          - idxbench2
+          - idxbench3
+          - idxbench4
+          - idxbench5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: build ${{ matrix.project }}
+        run: dotnet build "${{ matrix.project }}" -c Release --nologo -v q
+
