@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
 
 static partial class Suites
@@ -190,6 +191,7 @@ static partial class Suites
     /// 底层是 Winsock 的 TransmitPackets，完成通知走 IOCP，不需要 P/Invoke。
     /// 注意 SendPacketsSendSize 对应 bytesPerSend，默认 0(≈64KB)，必须显式设大。
     /// </summary>
+    [SupportedOSPlatform("windows")]
     static async Task<Case> SfSendPackets(string path, int perSend)
     {
         long total = (long)SfFrames * SfFrame;
