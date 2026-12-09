@@ -1,0 +1,7 @@
+<Solution>
+  <!-- 唯一定义「构建什么」。experiments/ 下的归档工程不在此列。 -->
+  <!-- 本文件位于 src/dotnet/：新增语言时在自己的子树里放各自的构建清单。 -->
+  <Project Path="benchmark/bench/Bench.csproj" />
+  <Project Path="benchmark/storebench/StoreBench.csproj" />
+  <Project Path="raftbench/raftbench.csproj" />
+</Solution>

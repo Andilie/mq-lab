@@ -2,7 +2,7 @@
 
 日期：2026-12-06
 环境：Windows 10.0.19045 / X64 / 12 核 / .NET 10.0.11 / G 盘 NVMe（Kingston SA2000）/ loopback TCP
-工程：`bench/`　结果：`bench-results/bench.json`、`bench-results/bench.txt`
+工程：`src/dotnet/benchmark/bench/`　结果：`results/bench-results/bench.json`、`results/bench-results/bench.txt`
 
 > 本报告取代 `docs/performance-report-2026-12-06.md` 与各分项文档中的汇总性结论。分项文档（`memory-pool-bench.md`、`replication-bench.md`、`pipe-bench.md`、`mmap-bench.md`、`index-bench.md`、`sendfile-bench.md`）保留作过程记录，其中被后续数据修正的地方已在本文第 6 节列出。
 >
@@ -151,7 +151,7 @@ V3 看着最快，但它的前提是"预触碰不要钱"。日志段写一次、
 >
 > **修复**：分别累计 `sumMinTicks` / `sumMaxTicks`，多数派与全部各按自己的 ack 耗时算吞吐，口径与 `pipeline` 套件一致（只算 ack 往返，不含拼装）。
 >
-> **验证**（`G:/mq-lab/bench-results-quorumfix/bench.txt`，3 轮 + 1 轮预热，G 盘）：
+> **验证**（`G:/mq-lab/results/bench-results-quorumfix/bench.txt`，3 轮 + 1 轮预热，G 盘）：
 
 | 批大小/模式 | 修复前（两行相同） | 修复后多数派 | 修复后全部 | MB/s 比值 vs p50 倒数比 |
 |---|---|---|---|---|
@@ -167,7 +167,7 @@ V3 看着最快，但它的前提是"预触碰不要钱"。日志段写一次、
 > 本表下方的三档横向对比仍是**修复前**的 30 轮历史数据，吞吐列仅供回顾，**新的多数派吞吐以上表为准**。
 >
 > **Span 化审计（2026-12-07）**：逐个核对热路径后，`Assemble` 的入参从 `byte[] dest` 改为 `Span<byte> dest`（`Suites.Net.cs:179`，三个调用点隐式转换）。其余热路径本来就是 Span：`Crc32C(ReadOnlySpan<byte>)`、socket `Write(span)`、`FileStream.Write(span)`、日志追加 `RandomAccess.Write(handle, span, offset)`。所有 `new byte[]` 都在初始化阶段一次分配（`head`/`partA`/`partB`/1 字节 ack buffer），**每轮 `Round()` 零分配**；`sendBuf` 来自 `ArrayPool.Rent`。ack buffer 用 `byte[1]` + `AsMemory()` 是因为 `ReadExactlyAsync` 的异步签名不能接受 `ref struct` Span，1 字节且只分配一次。
-> 重跑结果 `G:/mq-lab/bench-results-quorumfix-span/bench.txt`：512KB 页缓存多数派 656.51 MB/s（上轮 653.25），1KB 9.61（上轮 9.58）；16KB 波动到 110.41（上轮 124.03，p50 110.6→126.1 µs，3 轮小样本噪声）。多数派/全部吞吐比仍严格等于 p50 倒数比，语义未变。
+> 重跑结果 `G:/mq-lab/results/bench-results-quorumfix-span/bench.txt`：512KB 页缓存多数派 656.51 MB/s（上轮 653.25），1KB 9.61（上轮 9.58）；16KB 波动到 110.41（上轮 124.03，p50 110.6→126.1 µs，3 轮小样本噪声）。多数派/全部吞吐比仍严格等于 p50 倒数比，语义未变。
 >
 > **预分配缓冲的类型语义（2026-12-07）**：用户要求即便是一次性预分配也不留裸 `byte[]` 变量——能用 `Span<byte>` 就用，跨 `await` 或要存进 `Seg`（`ReadOnlyMemory<byte>`）的就用 `Memory<byte>`。三个核心套件已改：
 > - `head` / `partA` / `partB` / `payload` / `block` → `Memory<byte>`（喂 `Seg` 或跨 `WriteAsync`），同步填充走 `.Span`；
@@ -175,9 +175,9 @@ V3 看着最快，但它的前提是"预触碰不要钱"。日志段写一次、
 > - `Assemble` 入参 `Span<byte>`（已改）；
 > - `ArrayPool.Rent` 的返回值单独留作 `rented` / `rentedBuf` 供 `Return`，缓冲变量本身是 `Memory<byte>`/`Span<byte>`。
 >
-> 全量重跑 `G:/mq-lab/bench-results-spanmem/bench.txt`（3 轮 + 1 预热）：八套件全部通过，多数派/全部吞吐比仍等于 p50 倒数比；pipeline 16KB 窗口 4 = 241,110 msg/s（原 231,430），量级一致。**没有引入 GC 压力**（所有变体 `B_per_op=0`, `gen2=0`）。
+> 全量重跑 `G:/mq-lab/results/bench-results-spanmem/bench.txt`（3 轮 + 1 预热）：八套件全部通过，多数派/全部吞吐比仍等于 p50 倒数比；pipeline 16KB 窗口 4 = 241,110 msg/s（原 231,430），量级一致。**没有引入 GC 压力**（所有变体 `B_per_op=0`, `gen2=0`）。
 >
-> **全仓库风格统一（2026-12-07）**：按用户要求把 18 个项目全部统一为 Span/Memory 语义（能用 Span 用 Span，跨 await / 进 `ReadOnlyMemory` 字段用 `Memory<byte>`，`new byte[]` 仅作后端存储）。全项目编译通过。全量重跑 `G:/mq-lab/bench-results-allspan/bench.txt`：quorum 512KB 页缓存多数派 643.15 MB/s（上轮 643.93）、pipeline 1KB 窗口 4 16,608 msg/s（上轮 17,089），均为 3 轮噪声，无回归。
+> **全仓库风格统一（2026-12-07）**：按用户要求把 18 个项目全部统一为 Span/Memory 语义（能用 Span 用 Span，跨 await / 进 `ReadOnlyMemory` 字段用 `Memory<byte>`，`new byte[]` 仅作后端存储）。全项目编译通过。全量重跑 `G:/mq-lab/results/bench-results-allspan/bench.txt`：quorum 512KB 页缓存多数派 643.15 MB/s（上轮 643.93）、pipeline 1KB 窗口 4 16,608 msg/s（上轮 17,089），均为 3 轮噪声，无回归。
 >
 > **保留的 13 处裸 `byte[]`（都是被测对象或第三方 API 签名，不是遗漏）**：
 > - 被测对象：`Suites.Storage.cs:49` 与 `poolbench:169,176` 的 `new byte[512KB]`；`idxbench2` 的 objKeys/arena/buckets/copyBucket/copyAll；`idxbench5:31` target；`fileio:33` `byte[8][]`
@@ -417,6 +417,55 @@ min 只有中位数的 1/3。如果只跑一轮撞上 min，会得出"默认参�
 - **禁止**：拿 CI 的 3 轮 p99 当 SLO、拿 CI 的 fsync 绝对值当线上预期、拿 Ubuntu 的 39 µs 与本地 96 µs 直接相减。
 - **要补的**：Linux 上 30 轮全量目前没有跑过（CI 为了时长只跑 3 轮）。若要给 Linux 下 SLO，需要先解决 CI 时长预算，而不是相信这 3 轮。
 
+### 7.5 修复后 CI 复跑（2026-12-06 17:28 UTC）
+
+推 GitHub 重跑 Ubuntu / Windows 各一份（3 轮 + 2 预热，.NET 10.0.15 / 4 核），验证两件事：
+
+**① quorum 吞吐列修复跨平台生效**：12/12 组合（6 配置 × 2 平台）多数派 MB/s 全部大于全部 MB/s，修复前"两行完全相同"的 bug 特征消失。
+
+| 平台 | 配置 | 多数派 MB/s | 全部 MB/s | MB/s 比 | p50 倒数比 |
+|---|---|---|---|---|---|
+| Ubuntu | 512KB 页缓存 | 1221.10 | 941.79 | 1.297 | 1.252 |
+| Ubuntu | 16KB 页缓存 | 278.61 | 208.75 | 1.335 | 1.457 |
+| Ubuntu | 1KB 页缓存 | 22.91 | 17.16 | 1.336 | 1.424 |
+| Windows | 512KB 页缓存 | 1588.60 | 1488.10 | 1.068 | 1.204 |
+| Windows | 16KB 页缓存 | 272.02 | 235.14 | 1.157 | 1.129 |
+| Windows | 1KB 页缓存 | 21.05 | 17.32 | 1.215 | 1.150 |
+
+（落盘 6 组同样全部通过，MB/s 比 1.02–1.42。MB/s 比值与 p50 倒数比不必严格相等：前者用累计 tick 均值，后者是中位数，3 轮小样本下分布不同；**方向全对即证明修复生效**。）
+
+旧 CI 的 512KB 页缓存多数派 MB/s（Ubuntu 779 / Windows 982）实为等全部的墙钟吞吐，新值 1221 / 1589 是真正的多数派吞吐，**+57% / +62% 是修正口径带来的，不是性能提升**。
+
+**② Span/Memory 统一无回归**：非 quorum 套件的变化全部可解释为冷启动噪声或已知异常。
+
+| 项 | 旧 CI → 新 CI | 解释 |
+|---|---|---|
+| Win pool 纯 Span | 57,600 → 10,600 ns | 旧值正是 §7.2 标注的冷启动异常；新值回到正常量级 |
+| Win pool `new byte[]` | 105,400 → 28,300 ns | GC 时机噪声，p99 仍达 1.16 ms；绝对值本就不可引用 |
+| Ubuntu transport M0 | 79,279 → 79,419 ns | +0.2%，稳定 |
+| Ubuntu 小帧 Pipe | 1.766M → 1.841M fps | +4.3%，稳定 |
+| Ubuntu mmap V1 | 165,920 → 159,210 ns | −4.0%，稳定 |
+| pipeline 16KB 窗口 4 | Ubuntu 388k→456k / Win 390k→641k msg/s | 3 轮噪声 + runner 差异，量级一致；窗口 4 甜点结论不变 |
+
+**③ 本次 CI 再次确认的既有结论**：并行发送 P1 仍无稳定收益（Ubuntu +2.4%、Windows +12.7% 变慢）；TLS 吞吐仍约为明文的 0.3×；`TransmitFile` ps=256K 仍快于 default（Windows 4316 vs 2610 MB/s）；`sendfile(2)` p50 仍稳定在 31 µs。
+
+### 7.6 警告修复后的 CI 复跑（2026-12-06 17:37–17:39 UTC）
+
+修掉全部 21 条 CI 警告（CA1416 加 `[SupportedOSPlatform("windows")]`；18 条 Node 20 弃用通过 checkout@v7.0.1 / setup-dotnet@v6.1.0 / upload-artifact@v7.0.2 消除）后再次推送，三份产物齐全。**quorum 多数派 > 全部在 12/12 组合上再次成立**（两次独立 CI 均通过，修复稳定）。
+
+与上一轮 CI 的差异都是 3 轮噪声或 runner 波动，非回归：
+
+| 项 | 上轮 → 本轮 | 判断 |
+|---|---|---|
+| Win pool 纯 Span | 10,600 → 34,200 ns | 本轮 p50 范围 10,400–49,000（4.7×），冷启动噪声；同轮 ArrayPool 也是 9,700–43,900。5 轮的 pool-linux 是 5,508 ns，正常 |
+| Ubuntu 小帧 Pipe | 1.84M → 3.62M fps | runner 资源波动；同轮内 Pipe 仍远快于 ReadExactly，关系未变 |
+| Ubuntu pipeline 16KB 窗口 4 | 456k → 760k msg/s | 同上；窗口 4 仍是甜点，结构与量级未变 |
+| Win quorum 512KB 页缓存多数派 | 1588.6 → 1582.8 MB/s | −0.4%，稳定 |
+
+本轮新增可引用的一点：`sendfile(2)` p50 两次 CI 分别为 31.3 µs 与 20.5 µs，都远低于 V0 Read+Send 的 154–176 µs，且 Windows 上 `TransmitFile(ps=256K)` 4234 MB/s > default 2656 MB/s——**ps 参数的重要性在 warning 修复后仍成立**。
+
+**结论**：21 条警告已全部消除，代码与 CI 配置变更未改变任何性能结论。设计决策表（第 5 节）无需修改。
+
 ---
 
 ## 8. 边界
@@ -437,16 +486,16 @@ min 只有中位数的 1/3。如果只跑一轮撞上 min，会得出"默认参�
 
 ```bash
 # 全量，30 轮 + 3 轮预热
-dotnet run -c Release --project bench -- \
+dotnet run -c Release --project src/dotnet/benchmark/bench -- \
   --rounds 30 --warmup 3 \
   --data G:/mq-lab/bench-data \
-  --out G:/mq-lab/bench-results
+  --out G:/mq-lab/results/bench-results
 
 # 只跑关心的套件
-dotnet run -c Release --project bench -- --suites quorum,sendfile --rounds 30 --warmup 3
+dotnet run -c Release --project src/dotnet/benchmark/bench -- --suites quorum,sendfile --rounds 30 --warmup 3
 
 # 与上次结果比对（p50 涨幅 > 25% 时退出码 1）
-dotnet run -c Release --project bench -- --baseline G:/mq-lab/bench-results/bench.json
+dotnet run -c Release --project src/dotnet/benchmark/bench -- --baseline G:/mq-lab/results/bench-results/bench.json
 ```
 
 | 参数 | 说明 |
@@ -459,3 +508,17 @@ dotnet run -c Release --project bench -- --baseline G:/mq-lab/bench-results/benc
 | `--baseline FILE` | 与历史结果比对 |
 
 **输出格式**：`p50_ns=中位数 [min~max]`，min/max 是跨轮范围，用于判断稳定性。
+
+---
+
+## 10. 存储引擎 / 日志库选型（storebench，结果待填）
+
+`bench` 覆盖的是**我们自己的数据面实现**。为了回答主命题——**是否继续自研数据面，还是换成 FASTER Log / FasterKV**——另建 `src/dotnet/benchmark/storebench/`，用同一 payload、同一条数、同一 G 盘数据目录做同口径实测。（ZLogger 是旁支的日志库对照，不参与数据面决策。）
+
+- 项目：`G:\mq-lab\storebench\StoreBench.csproj`
+- 依赖：`Microsoft.FASTER.Core 2.6.5`、`ZLogger 2.6.2`、`net10.0`
+- 套件：`segment`（自研基线）、`fasterlog`、`fasterkv`、`zlog`
+- 状态：**正式跑数完成**（3 轮 + 1 轮预热，10 万条 × 1KB，`G:/mq-lab/results/storebench-results-final/`）
+- 方法、命令、判定口径与结果表：`docs/storebench.md`
+
+**核心数字**（2026-12-07 同语义实测 `results/storebench-results-bpcompare`）：自研改为**v1 最佳实践段写入**（57B batch 头 + 硬件 CRC + 每 4KB 稀疏索引 + 16KB 批 + 页缓存 ack），追加 **95.7 万条/s / 934 MB/s / p99 3.01 µs / 0 分配**；FASTER Log 官方默认配置 **96.9 万条/s / 946 MB/s / p99 344 ns / 0.087 B**。**吞吐基本打平（FASTER 1.01×），延迟 FASTER 更好（p50 16.7×、p99 8.7×）**。此前用“无头无 CRC 无索引”裸写（204 万）对比 FASTER 是偏袒自研，已从主表移除；1MB page 的 p99 43 µs 也是配置假象，已撤回。ack 等提交 **3,173 条/s（约 300× 退化）**；FasterKV 内存读 175 ns、冷盘读 105.6 µs（8,323 ops/s），checkpoint 80.9 ms + 恢复 161.4 ms。**主命题结论：继续自研，v1 不采用 FASTER Log/KV，但理由不再是性能**——FASTER 在 append 上打平/更好；选择自研是为了 57B 格式、稀疏索引、`(handle,filePos,length)` 零拷贝读、ISR/HW 集成与不受不再维护的仓库约束。

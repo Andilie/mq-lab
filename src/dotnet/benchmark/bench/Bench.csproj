@@ -12,4 +12,8 @@
     <!-- System.IO.Pipelines 在 Microsoft.AspNetCore.App 里，不在 NETCore.App -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- 溯源逻辑两个 harness 共用一份，避免漂移 -->
+    <Compile Include="../../Provenance.cs" Link="Provenance.cs" />
+  </ItemGroup>
 </Project>

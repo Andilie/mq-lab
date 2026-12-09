@@ -1,0 +1,81 @@
+name: bench-continuous
+
+# 连续基准：每次 main push + 每日定时，跑全量套件，产物上传为 artifact。
+# 定位：共享 runner 硬件不固定，数字用于回归与趋势，不作可引用的绝对值；
+#       可引用的绝对值只在本地固定 G 盘 NVMe 上产出（见 src/dotnet/benchmark/README.md）。
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "统计轮次（跨轮次取中位数）"
+        default: "3"
+      warmup:
+        description: "预热轮次（结果丢弃）"
+        default: "2"
+  push:
+    branches: [main]
+    paths:
+      - "src/dotnet/benchmark/**"
+  schedule:
+    # 每日 10:00 UTC（18:00 北京时间）
+    - cron: '0 10 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  continuous:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 环境信息
+        shell: bash
+        run: |
+          echo "=== dotnet ===" && dotnet --info | head -12
+          echo "=== runner ===" && echo "${{ runner.os }} / ${{ runner.arch }}"
+          echo "=== commit ===" && git rev-parse HEAD
+
+      - name: 运行全量基准
+        shell: bash
+        run: |
+          ROUNDS="${{ github.event.inputs.rounds }}"
+          WARMUP="${{ github.event.inputs.warmup }}"
+          if [ -z "$ROUNDS" ]; then ROUNDS=3; fi
+          if [ -z "$WARMUP" ]; then WARMUP=2; fi
+          # 数据显式放 runner 临时目录：Linux 上不再是默认的 G:/ 路径，避免静默失真
+          dotnet run -c Release --project src/dotnet/benchmark/bench -- \
+            --rounds "$ROUNDS" --warmup "$WARMUP" --suites all \
+            --data "${{ runner.temp }}/bench-data" --out bench-results
+
+      - name: 写入 Job Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench-results/bench.txt ]; then
+            {
+              echo '> 共享 runner 结果，仅作回归与趋势，不作可引用的绝对值。'
+              echo '```'
+              cat bench-results/bench.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 上传结果（含 provenance）
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: continuous-${{ matrix.os }}-${{ github.sha }}
+          path: bench-results/
+          if-no-files-found: warn
+          retention-days: 90

@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/dotnet/**"
+      - "experiments/dotnet/**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "src/dotnet/**"
+      - "experiments/dotnet/**"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  # 主线边界：mq-lab.slnx 是唯一定义「构建什么」的入口
+  build-main:
+    name: build solution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+      - name: build mq-lab.slnx
+        run: dotnet build src/dotnet/mq-lab.slnx -c Release --nologo -v q
+
+  # 归档不会腐烂：只编译历史实验工程，不运行、不产出数字
+  # 排除两个：bfbench（依赖 Garnet，启动探测 IMDS）、surgewavebench（已被 storebench 取代，且未跟踪）
+  build-archive:
+    name: build archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - experiments/dotnet/bench-fsync
+          - experiments/dotnet/bench-gc
+          - experiments/dotnet/quorumfloor
+          - experiments/dotnet/transportbench
+          - experiments/dotnet/poolbench
+          - experiments/dotnet/pipebench
+          - experiments/dotnet/mmapbench
+          - experiments/dotnet/idxbench
+          - experiments/dotnet/idxbench2
+          - experiments/dotnet/idxbench3
+          - experiments/dotnet/idxbench4
+          - experiments/dotnet/idxbench5
+          - experiments/dotnet/fileio
+          - experiments/dotnet/sendfilebench
+          - experiments/dotnet/http3bench
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+      - name: build ${{ matrix.project }}
+        run: dotnet build "${{ matrix.project }}" -c Release --nologo -v q

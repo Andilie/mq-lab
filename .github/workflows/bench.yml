@@ -10,11 +10,15 @@ on:
         description: "预热轮次（结果丢弃）"
         default: "2"
       suites:
-        description: "套件：all 或 pool,transport,pipe,mmap,quorum,pipeline,index,sendfile 的任意组合"
+        description: "bench 工程套件：all 或 pool,transport,pipe,mmap,quorum,pipeline,index,net,sendfile 的任意组合（storebench 不在本工作流）"
         default: "all"
   push:
     paths:
-      - "bench/**"
+      - "src/dotnet/benchmark/**"
+      - ".github/workflows/bench.yml"
+  pull_request:
+    paths:
+      - "src/dotnet/benchmark/**"
       - ".github/workflows/bench.yml"
 
 permissions:
@@ -56,7 +60,7 @@ jobs:
           if [ -z "$WARMUP" ]; then WARMUP=2; fi
           if [ -z "$SUITES" ]; then SUITES=all; fi
           echo "rounds=$ROUNDS  warmup=$WARMUP  suites=$SUITES"
-          dotnet run -c Release --project bench -- \
+          dotnet run -c Release --project src/dotnet/benchmark/bench -- \
             --rounds "$ROUNDS" --warmup "$WARMUP" --suites "$SUITES" --out bench-results
 
       - name: 写入 Job Summary
@@ -65,6 +69,7 @@ jobs:
         run: |
           if [ -f bench-results/bench.txt ]; then
             {
+              echo '> 共享 runner 结果，仅作回归门禁，不作可引用的绝对值。'
               echo '```'
               cat bench-results/bench.txt
               echo '```'
@@ -89,44 +94,10 @@ jobs:
         with:
           dotnet-version: "10.0.x"
       - name: pool 套件
-        run: dotnet run -c Release --project bench -- --rounds 5 --warmup 2 --suites pool --out bench-results
+        run: dotnet run -c Release --project src/dotnet/benchmark/bench -- --rounds 5 --warmup 2 --suites pool --out bench-results
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: bench-pool-linux
           path: bench-results/
           if-no-files-found: warn
-
-  # 归档不会腐烂：只编译历史实验工程，不运行、不产出数字
-  # 排除 bfbench（依赖 Microsoft.Garnet，几十 MB 且启动会探测 IMDS）
-  build-archive:
-    name: build archive
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        project:
-          - bench-gc
-          - quorumfloor
-          - transportbench
-          - poolbench
-          - pipebench
-          - mmapbench
-          - idxbench
-          - idxbench2
-          - idxbench3
-          - idxbench4
-          - idxbench5
-          - fileio
-          - sendfilebench
-          - http3bench
-          - raftbench
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-dotnet@v6.1.0
-        with:
-          dotnet-version: "10.0.x"
-      - name: build ${{ matrix.project }}
-        run: dotnet build "${{ matrix.project }}" -c Release --nologo -v q
-

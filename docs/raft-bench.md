@@ -1,7 +1,7 @@
 # Raft 单组提交延迟：Kommander 实测
 
 日期：2026-12-06　环境：Windows 10.0.19045 / 12 核 / .NET 10.0.11 / loopback
-工程：`raftbench/`（`dotnet run -c Release -- kommander <frameBytes>`）
+工程：`src/dotnet/raftbench/`（`dotnet run -c Release -- kommander <frameBytes>`）
 
 ## 结论摘要
 

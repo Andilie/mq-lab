@@ -2,7 +2,7 @@ using System.Text.Json;
 
 int rounds = 3;
 int warmup = 2;
-string outDir = "bench-results";
+string? outDir = null;   // 不传 --out 时自动落 results/<runId>
 string? baselinePath = null;
 string suitesArg = "all";
 string? dataDir = null;
@@ -42,6 +42,18 @@ foreach (var s in want)
 
 bool On(string s) => want.Contains("all") || want.Contains(s);
 var selected = known.Where(On).ToArray();
+
+// 溯源在开跑前确定：runId 同时作为默认输出目录名，文档可稳定引用
+var config = new Dictionary<string, string>
+{
+    ["rounds"] = rounds.ToString(), ["warmup"] = warmup.ToString(),
+    ["suites"] = string.Join(",", selected), ["data"] = Common.DataDir,
+};
+var seed = Provenance.Create("bench", args, config);
+outDir ??= Path.Combine(Provenance.RepoRoot(), "results", seed.RunId);
+var prov = seed.WithOut(outDir);
+Console.Error.WriteLine($"run : {prov.RunId}   git: {prov.GitSha[..Math.Min(7, prov.GitSha.Length)]}{(prov.Dirty ? " (dirty)" : "")}");
+Console.Error.WriteLine($"out : {outDir}");
 Console.Error.WriteLine($"套件: {string.Join(", ", selected)}");
 
 var all = new List<Case>();
@@ -85,10 +97,11 @@ foreach (var g in all.GroupBy(c => (c.Suite, c.Name)))
 
 Directory.CreateDirectory(outDir);
 var env = Common.Env();
-var json = JsonSerializer.Serialize(new Bundle(env, rounds, agg), new JsonSerializerOptions { WriteIndented = true });
+var json = JsonSerializer.Serialize(new Bundle(env, rounds, agg, prov), new JsonSerializerOptions { WriteIndented = true });
 File.WriteAllText(Path.Combine(outDir, "bench.json"), json);
 
 var sb = new System.Text.StringBuilder();
+sb.AppendLine(prov.Describe());
 sb.AppendLine($"env : {env.os} / {env.arch} / {env.cores} cores / .NET {env.dotnet}");
 sb.AppendLine($"time: {env.timestamp}   rounds: {rounds} (warmup {warmup} discarded)");
 sb.AppendLine($"data: {Common.DataDir}   <- 磁盘相关数字受此目录所在盘影响");
@@ -114,6 +127,7 @@ foreach (var g in agg.GroupBy(c => c.Suite))
 var text = sb.ToString();
 File.WriteAllText(Path.Combine(outDir, "bench.txt"), text);
 Console.WriteLine(text);
+Common.Index(prov, outDir, agg);
 
 if (baselinePath is not null && File.Exists(baselinePath))
 {

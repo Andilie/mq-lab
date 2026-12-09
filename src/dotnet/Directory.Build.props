@@ -1,0 +1,9 @@
+<Project>
+  <!-- 全局工程约定：所有工程（含 experiments/ 归档）共用同一 TFM 与分析器基线。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

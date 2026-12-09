@@ -7,35 +7,32 @@
 ## 目录
 
 ```
-bench/      六套件基准（CI 跑这个）
-docs/       设计文档与测试报告
-.github/    CI 工作流
+docs/          设计文档与测试报告（语言无关）
+src/dotnet/    .NET 主线：global.json + Directory.Build.props + mq-lab.slnx 只作用于本子树
+  benchmark/   性能基准，按层次分工程（总入口见其 README.md）
+    bench/     子系统与复制语义（8 套件，CI 主入口）
+    storebench/ 存储引擎层（Segment / FASTER / Tsavorite / Surgewave / FasterKV）
+  raftbench/   元数据层（Kommander，G-M1 落点）
+results/       基准产物（整体 gitignore）+ index.md 自动索引；新运行自动落 results/<runId>
+experiments/   归档实验，按语言分：dotnet/（17 个工程），不进 solution、不进门禁
+thirdparty/    vendored 源码（不受我们的构建配置影响）
+.github/       CI 工作流
 ```
 
-`bench/` 之外的目录是一次性实验，保留是为了让文档里引用的数字可追溯：
+顶层只有 7 个目录。`results/` 整体不入库——产物随用随生成，文档引用 run_id。
 
-| 目录 | 内容 | 是否已被 `bench/` 覆盖 |
-|---|---|---|
-| `bench-fsync/` | 批大小 × fsync 策略 | 部分（transport 的 M1） |
-| `bench-gc/` | group commit（4 writer） | 否 |
-| `quorumfloor/` | quorum 提交下界 | ✅ `quorum` |
-| `transportbench/` | 传输成本分解 | ✅ `transport` |
-| `poolbench/` | 内存池对比 | ✅ `pool` |
-| `pipebench/` | Pipe vs ReadExactly | ✅ `pipe` |
-| `mmapbench/` | mmap 直读日志区 | ✅ `mmap` |
-| `idxbench/` … `idxbench5/` | 索引结构五轮迭代 | 部分（`index`） |
-| `bfbench/` | Bf-Tree 稳定性验证 | 否（结论是否决） |
+**结果溯源**：不传 `--out` 时自动写 `results/<UTC时间>-<git短sha>/`，`bench.json` 内含 `provenance`（完整 git sha、工作树是否 dirty、命令行、全部配置），`bench.txt` 头部同样打印；每次运行自动在 `results/index.md` 顶部追加一行。历史 22 次运行是补录（当时未记录 git sha，索引里标"未知"），git sha 无法追溯。
 
 ## 跑基准
 
 ```bash
-dotnet run -c Release --project bench -- --rounds 3 --data ./bench-data --out bench-results
+dotnet run -c Release --project src/dotnet/benchmark/bench -- --rounds 3 --data ./bench-data --out results/bench-results
 ```
 
 | 参数 | 说明 |
 |---|---|
 | `--rounds N` | 轮次，跨轮次取中位数（默认 3） |
-| `--out DIR` | 输出目录（默认 `bench-results`） |
+| `--out DIR` | 输出目录（默认 `results/bench-results`） |
 | `--baseline FILE` | 与上次 `bench.json` 比对，p50 涨幅 >25% 时退出码为 1 |
 | `--suites LIST` | 只跑指定套件，逗号分隔（默认 `all`） |
 | `--data DIR` | 临时数据目录（默认在程序目录下） |
@@ -60,17 +57,22 @@ dotnet run -c Release --project bench -- --rounds 3 --data ./bench-data --out be
 只跑关心的：
 
 ```bash
-dotnet run -c Release --project bench -- --suites quorum,index --rounds 3
+dotnet run -c Release --project src/dotnet/benchmark/bench -- --suites quorum,index --rounds 3
 ```
 
 ### CI
 
-推送到 `main`（改动 `bench/**` 或工作流本身）会触发 `.github/workflows/bench.yml`：
+三个工作流，职责分离：
 
-- **`bench`**：`ubuntu-latest` 与 `windows-latest` 并行，跑 `--suites all`，3 轮，产物上传为 artifact，摘要写进 Job Summary
-- **`pool (fast gate)`**：只跑 `pool`，5 轮，约一分钟，适合当 PR 门禁
+| 工作流 | 触发 | 做什么 |
+|---|---|---|
+| `ci.yml` | push / PR（源码或工作流变更） | 编译 `mq-lab.slnx` + 15 个归档工程，**不跑基准** |
+| `bench.yml` | push / PR（`src/dotnet/benchmark/**`）+ 手动 | `bench` 全平台 3 轮；`pool` fast gate 5 轮（PR 门禁） |
+| `bench-continuous.yml` | main push + 每日定时 + 手动 | 全量 `bench`，产物上传 artifact（含 provenance），累积趋势 |
 
-也可手动触发并指定套件：Actions → bench → Run workflow → 填 `suites`（如 `quorum,index`）。
+手动跑指定套件：Actions → bench → Run workflow → 填 `suites`（如 `quorum,index`）。
+
+> **CI 数字只作回归与趋势，不作可引用的绝对值**：共享 runner 硬件不固定（同一配置本地跨运行就能摆动 2.5×）。可引用的绝对值只在本地固定 G 盘 NVMe 上产出。CI 产物以 artifact 形式保留 90 天，绑定 commit。
 
 ## 基准纪律
 
@@ -108,6 +110,10 @@ dotnet run -c Release --project bench -- --suites quorum,index --rounds 3
 | Pipe 大批在 Linux 上不吃亏 | Windows −27%，Linux +5%；小帧两平台都 +4× |
 | **否决** mmap 直读日志区 | 缺页税：Windows 净亏 47%，Linux 净亏 13% |
 | 索引全内存足够 | 100 万条查找 0.3–0.6 µs，快照替换 3–5 ms；重建才是分水岭（数组 3 ms vs Dictionary 15 ms vs Frozen 40 ms） |
+| 三方存储对照：16KB 批自研 114 万条/s，FASTER 52–120 万（自身摆动 2.3×），Surgewave 18.6 万 | 256KB 以上自研 220–260 万，领先 FASTER 1.6–1.9×；Surgewave 慢在引擎内建、不可配置的 fsync |
+| TsavoriteLog 41–51 万条/s，比 FASTER 低 2.4–3×；**Garnet 官方 AOF 配置（每 op 提交）是最慢一档** | 改 `--aof-commit-freq` 比调页大小重要；`Tsavorite.core.dll` 随 `Microsoft.Garnet` 包发布，无需 vendor |
+| **开源日志引擎的持续吞吐不可承诺** | 同配置跨运行：FASTER 52–129 万（6 次）、Tsavorite 42–119 万（4 次），摆动 2.5–2.8×；自研段 99–115 万（1.16×）。单次跑分的倍数结论一律作废 |
+| **日志句柄禁用 `FileOptions.Asynchronous`** | 同步 `RandomAccess.Write` 走异步句柄，16KB 每次多 9.3 µs（2.35×）、1MB 每次多 112 µs |
 | 控制面用 DotNext，数据面自研 ISR | 见架构文档 |
 
 完整数据与推导：`docs/performance-report-2026-12-06.md`
@@ -130,10 +136,13 @@ dotnet run -c Release --project bench -- --suites quorum,index --rounds 3
 | `docs/sendfile-bench.md` | 读路径零拷贝（`sendfile` / `TransmitFile` / `bytesPerSend`） |
 | `docs/raft-bench.md` | Raft 单组提交延迟（Kommander）：往返 645 µs，大消息有效带宽仅 116 MB/s |
 | `docs/bf-tree-validation.md` | Bf-Tree 稳定性验证（否决） |
+| `docs/storebench.md` | 是否继续自研数据面：自研段 vs FASTER Log / FasterKV（含提交语义与 ZLogger 旁支） |
+| `docs/storage-3way-bench.md` | **三方存储引擎对照（补测）**：自研段 / FASTER Log / Surgewave，批大小扫描、p50 兑现率、读路径、恢复 |
+| `docs/tsavorite-log.md` | Tsavorite 里也有 Log（Garnet AOF 在用）+ **同口径跑分与 Garnet 官方 AOF 配置**，为什么仍不直接当数据面 |
 
-## 历史工程（未并入 `bench/`）
+## 历史工程
 
-`sendfilebench/`、`fileio/`、`bfbench/`、`idxbench*/` 等为一次性验证工程，保留源码供追溯，不参与 CI。
+一次性验证工程已全部收进 `experiments/dotnet/`，逐项状态（内容 / 被谁取代 / 文档依据）见 `experiments/README.md`。它们保留源码供追溯，不进 `src/dotnet/mq-lab.slnx`、不参与 CI 门禁。
 
 ## 当前阶段
 

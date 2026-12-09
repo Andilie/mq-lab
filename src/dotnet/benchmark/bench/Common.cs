@@ -31,7 +31,8 @@ sealed class Case
 
 record EnvInfo(string os, string arch, int cores, string dotnet, string timestamp);
 
-record Bundle(EnvInfo env, int rounds, List<Case> cases);
+// provenance 可为 null：读旧基线 JSON 时不存在该字段，不能因此让比对失败。
+record Bundle(EnvInfo env, int rounds, List<Case> cases, Provenance? provenance = null);
 
 static class Common
 {
@@ -52,6 +53,42 @@ static class Common
     {
         Directory.CreateDirectory(dir);
         DataDir = Path.GetFullPath(dir);
+    }
+
+
+    /// <summary>把本次运行自动追加到输出目录同级的 index.md（首行是表头，不存在则创建）。</summary>
+    public static void Index(Provenance prov, string outDir, List<Case> agg)
+    {
+        try
+        {
+            // 索引永远写仓库根 results/index.md，不受 --out 位置影响
+            var index = Path.Combine(Provenance.RepoRoot(), "results", "index.md");
+            Directory.CreateDirectory(Path.GetDirectoryName(index)!);
+            var cfg = string.Join(" ", prov.Config.Where(kv => kv.Key is not ("harness" or "out" or "data"))
+                                                  .Select(kv => $"{kv.Key}={kv.Value}"));
+            var suites = prov.Config.GetValueOrDefault("suites", "?");
+            var sha = prov.GitSha.Length >= 7 ? prov.GitSha[..7] : prov.GitSha;
+            // 记相对仓库根的完整路径：--out 指到 results/ 外时也能定位
+            var root = Provenance.RepoRoot();
+            var fullOut = Path.GetFullPath(outDir);
+            var rel = fullOut.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                ? Path.GetRelativePath(root, fullOut).Replace('\\', '/')
+                : fullOut.Replace('\\', '/');
+            var row = $"| {prov.RunId} | {sha}{(prov.Dirty ? "*" : "")} | {suites} | {cfg} | {agg.Count} | `{rel}` |";
+
+            var header = "# 基准运行索引\n\n自动生成。新运行插入首个表格顶部；文档引用 run_id，不引用目录名。\n\n" +
+                         "| run_id | git | 套件 | 关键配置 | 用例数 | 输出目录 |\n" +
+                         "|---|---|---|---|---:|---|\n";
+            var lines = File.Exists(index)
+                ? File.ReadAllLines(index).ToList()
+                : new List<string>();
+            // 找到首个表格分隔行，在其后插新行（历史补录段在更下方，不受影响）
+            int at = lines.FindIndex(l => l.StartsWith("|---"));
+            if (at >= 0) lines.Insert(at + 1, row);
+            else { lines = header.TrimEnd('\n').Split('\n').ToList(); lines.Add(row); }
+            File.WriteAllLines(index, lines);
+        }
+        catch (Exception e) { Console.Error.WriteLine($"[index] 写入失败: {e.Message}"); }
     }
 
     public static double Ns(long t0) => (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency;

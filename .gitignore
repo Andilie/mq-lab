@@ -1,8 +1,8 @@
 bin/
 obj/
+# 基准产物统一落在 results/ 下；CI 的临时 bench-results 除外
+results/
 bench-results/
-bench-results-*/
-data/
 bench-data/
 *.user
 .vs/
