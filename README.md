@@ -125,6 +125,11 @@ dotnet run -c Release --project src/dotnet/benchmark/bench -- --suites quorum,in
 | `docs/next-gen-mq-plan-v0.1.md` | 定位、技术赌注、四道 Gate、竞争战略 |
 | `docs/architecture-v0.1.md` | 三种部署形态、五层模块、读写路径、故障矩阵 |
 | `docs/segment-format-v1.md` | 段文件字节级格式、崩溃恢复算法 |
+| `docs/dst-harness-design.md` | **Gate 1**：DST harness 设计（确定性机制、14 注入点、seed 覆盖、恢复断言、与 kill -9 分工、MVP、4 项待拍板） |
+| `docs/kafka-api-whitelist.md` | **Gate 0 产出**：11 API 白名单（含版本/用途/停止条件），11 vs 12 差异，KIP-848 边界 |
+| `docs/kafka-wire-spike.md` | **Gate 0 验证**：真实 Kafka 客户端 produce→fetch 闭环跑通，六个协议 schema 坑，差分测试骨架 |
+| `docs/kafka-protocol-perf.md` | KafkaProtocol 微基准（**直接链接 spike 真实源码**）：零拷贝 parse ~76–80 ns/128 B 与 payload 无关；存前拷一次在 16 KB 时慢 **19.1×**、多分配 129 倍 |
+| `docs/bounds-check-strategies.md` | **一页**：Reader 边界检查四策略对比（双重检查 / 缓存 span / 显式 Ensure / Unsafe），已采纳缓存 span 省 29% |
 | `docs/benchmark-report.md` | **30 轮全量基准报告（权威版）**：七套件、稳定性分级、决策表、6 次结论修正 |
 | `docs/performance-report-2026-12-06.md` | 早期的四组实测（历史，结论以 `benchmark-report.md` 为准） |
 | `docs/memory-pool-bench.md` | 缓冲区与内存池 |

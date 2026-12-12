@@ -21,5 +21,6 @@ CI 里有一个单独的 `build-archive` 矩阵会编译其中大多数工程（
 | `dotnet/sendfilebench/` | 读路径零拷贝 | ✅ `sendfile` | `docs/sendfile-bench.md` |
 | `dotnet/surgewavebench/` | Surgewave 原始跑分 | **已被 `storebench/Suites.Surgewave.cs` 取代**（口径更严：跨轮聚合 + 冷测量） | `docs/storage-3way-bench.md` |
 | `dotnet/transportbench/` | 传输成本分解 | ✅ `transport` | `docs/replication-bench.md` |
+| `dotnet/wirespike/` | **Gate 0**：手写 Kafka wire broker + 真实客户端连通验证 + 差分骨架 | 不进主线（一次性验证工程，结论已固化） | `docs/kafka-api-whitelist.md`、`docs/kafka-wire-spike.md` |
 
 "✅"只表示**主题**被主线覆盖，不表示用例等价——主线套件每个只有 1–6 个计时点，归档工程常有 3–8 个变体。要删除某个归档工程，必须先用同一份数据跑旧工程与 `bench/` 对齐数字。

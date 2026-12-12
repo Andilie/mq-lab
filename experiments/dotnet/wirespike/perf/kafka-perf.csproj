@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Optimize>true</Optimize>
+    <StartupObject>Program</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+  </ItemGroup>
+  <!-- 直接链接 spike 的真实源码，基准测的就是生产代码本身，不留第二份实现 -->
+  <ItemGroup>
+    <Compile Include="../KafkaCodec.cs" Link="KafkaCodec.cs" />
+    <Compile Include="../KafkaProtocol.cs" Link="KafkaProtocol.cs" />
+  </ItemGroup>
+</Project>

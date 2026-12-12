@@ -80,8 +80,19 @@
 - **数据位置不进元数据**：S3 key 自编码位置；本地盘只存稀疏的 `range → 节点` 映射
 - **所有权用 lease + fencing token**，不进共识日志（借 Kahuna 的模型，不借它的服务）
 - 元数据只剩：topic 定义、range map、消费位点 → **MB 级**
-- 因此 **单组 Raft（DotNext）足够**；不背 KRaft 的"元数据放大"
-- 何时换 Kommander：range map 涨到十万级、或需要元数据自身分片时。**第一版不要引入**
+- 共识层：**Kommander**（分片 Raft，已在用，645 µs 往返实测见 `raft-bench.md`）；不背 KRaft 的"元数据放大"
+
+> **2026-12-10 修正**：原文此处写"单组 Raft（DotNext）足够，第一版不要引入 Kommander"，**已作废**。
+> 错在把"元数据量小（MB 级）"当成"协调语义简单"——Raft 只保证日志复制与顺序，
+> 不提供 lease / fencing token / 锁 / CAS / watch / sequencer。紧邻的上一条"借 Kahuna 的模型、
+> 不借它的服务"正是要自己实现这层，而 `architecture-v0.2.md` §5 的工时表把
+> "schema · CAS · watch · Kommander 适配"记为 3 周——这 3 周是真实成本，不能用一句"单组 Raft 足够"抹掉。
+>
+> 补充事实（NuGet 一手）：Kahuna 与 Kommander 是两个产品，但**Kahuna 直接依赖 Kommander**
+> （`Kahuna.Shared` 依赖 `Kommander[1.6.10,)`；Kommander 官方页把它列为 "Used In Production" 产品之一）。
+> 二者是上层协调服务 / 下层共识库的上下位关系——"引入 Kahuna 不是换共识层"的判断成立。
+> Kommander 现为 1.16.x、支持 .NET 8/10/11，有 Jepsen + DST + TLA+ 验证；DotNext.Net.Cluster 是通用库里的 Raft 实现，
+> 无同级别正确性验证。v0.2 §5 已决策 v1 保持 Kommander、Kahuna 评估排 v1.5，本条与之对齐。
 
 ### 赌注 C · 测试：DST 是一等公民
 
